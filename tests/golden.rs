@@ -36,7 +36,7 @@ fn configuration_fields(config: &Configuration) -> serde_json::Map<String, Value
         "isAtHome": config.is_at_home, "userId": config.user_id, "userIsPaying": config.user_is_paying,
         "actorPermissionLevel": config.actor_permission_level,
         "maxTotalChargeUsd": infinite_as_null(config.max_total_charge_usd), "metaOrigin": config.meta_origin,
-        "testPayPerEvent": config.test_pay_per_event, "useChargingLogDataset": config.use_charging_log_dataset,
+        "testPayPerEvent": config.test_pay_per_event,
         "actorPricingInfo": config.actor_pricing_info, "chargedEventCounts": config.charged_event_counts,
         "actorStoragesJson": config.actor_storages_json,
         "inputSecretsPrivateKeyFile": config.input_secrets_private_key_file,

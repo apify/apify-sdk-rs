@@ -38,7 +38,9 @@ use crate::storage::DEFAULT_STORAGE_ALIAS;
 
 /// The synthetic event of an item stored in the default dataset.
 pub const DEFAULT_DATASET_ITEM_EVENT: &str = "apify-default-dataset-item";
-const LOCAL_CHARGING_LOG_DATASET_NAME: &str = "charging_log";
+/// The dataset every charge of a local pay-per-event run is logged to. Underscores are not valid
+/// in storage names on the platform.
+const LOCAL_CHARGING_LOG_DATASET_NAME: &str = "charging-log";
 const PAY_PER_EVENT: &str = "PAY_PER_EVENT";
 
 /// A charge to make.
@@ -279,13 +281,6 @@ impl ChargingManager {
     /// the environment or the API. `storage` holds the local charging log dataset.
     pub async fn init(&self, storage: &dyn StorageBackend) -> Result<(), ChargingError> {
         let configuration = &self.configuration;
-        if configuration.use_charging_log_dataset && configuration.is_at_home {
-            return Err(ChargingError::Invalid(
-                "Using the ACTOR_USE_CHARGING_LOG_DATASET environment variable is only supported in a local \
-                 development environment"
-                    .to_owned(),
-            ));
-        }
         if configuration.test_pay_per_event && configuration.is_at_home {
             return Err(ChargingError::Invalid(
                 "Using the ACTOR_TEST_PAY_PER_EVENT environment variable is only supported in a local development \
@@ -319,7 +314,8 @@ impl ChargingManager {
             state.pricing_model.as_deref() == Some(PAY_PER_EVENT)
         };
 
-        if is_ppe && configuration.use_charging_log_dataset {
+        // Local pay-per-event runs log every charge into a dataset, for debugging.
+        if is_ppe && !configuration.is_at_home {
             let name = StorageIdentifier::name(LOCAL_CHARGING_LOG_DATASET_NAME);
             if configuration.crawlee.purge_on_start {
                 Dataset::open(storage, &name).await?.drop_storage().await?;

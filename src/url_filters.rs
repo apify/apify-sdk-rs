@@ -126,7 +126,7 @@ impl RequestTransform {
             if purl.trim().is_empty() {
                 continue;
             }
-            patterns.push(Pattern { matcher: UrlMatcher::Regex(purl_to_regex(purl)?), options });
+            patterns.push(Pattern { matcher: UrlMatcher::RegexCrate(purl_to_regex(purl)?), options });
         }
         Ok((!patterns.is_empty()).then_some(RequestTransform { patterns }))
     }

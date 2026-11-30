@@ -344,6 +344,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "bit-set"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
+dependencies = [
+ "bit-vec",
+]
+
+[[package]]
+name = "bit-vec"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
+
+[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -413,16 +428,6 @@ checksum = "941cd9bd4ddab83cb46fa5a2d428f1c857b24ac78cb876cf7beb710840934bd7"
 dependencies = [
  "alloc-no-stdlib 3.0.0",
  "alloc-stdlib 0.3.0",
-]
-
-[[package]]
-name = "bstr"
-version = "1.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bb31b46c14244e20ee9984b11bf5c992b91fb6939fea616e3512c8baecdbe5f"
-dependencies = [
- "memchr",
- "serde_core",
 ]
 
 [[package]]
@@ -622,7 +627,7 @@ dependencies = [
 [[package]]
 name = "crawlee"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#19099a1a8e509de2c723feab1f2fec2c7c032025"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#e965e689061b6ffba7c801d5f493f0e66b9ed024"
 dependencies = [
  "crawlee-basic",
  "crawlee-core",
@@ -635,10 +640,12 @@ dependencies = [
 [[package]]
 name = "crawlee-basic"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#19099a1a8e509de2c723feab1f2fec2c7c032025"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#e965e689061b6ffba7c801d5f493f0e66b9ed024"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
+ "bytes",
  "chrono",
  "crawlee-core",
  "crawlee-http-client",
@@ -649,8 +656,10 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "rand 0.9.5",
+ "regex",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
@@ -661,16 +670,19 @@ dependencies = [
 [[package]]
 name = "crawlee-core"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#19099a1a8e509de2c723feab1f2fec2c7c032025"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#e965e689061b6ffba7c801d5f493f0e66b9ed024"
 dependencies = [
+ "anyhow",
  "async-trait",
  "base64 0.22.1",
  "bytes",
  "chrono",
  "crawlee-storage",
  "crawlee-utils",
+ "fancy-regex",
  "flate2",
  "indexmap",
+ "json5",
  "parking_lot",
  "rand 0.9.5",
  "regex",
@@ -688,7 +700,7 @@ dependencies = [
 [[package]]
 name = "crawlee-http"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#19099a1a8e509de2c723feab1f2fec2c7c032025"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#e965e689061b6ffba7c801d5f493f0e66b9ed024"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -698,10 +710,15 @@ dependencies = [
  "crawlee-core",
  "crawlee-http-client",
  "crawlee-utils",
+ "cssparser 0.37.0",
+ "ego-tree",
  "encoding_rs",
+ "fancy-regex",
  "http",
+ "indexmap",
  "parking_lot",
  "scraper",
+ "selectors 0.38.0",
  "serde",
  "serde_json",
  "simdutf8",
@@ -709,12 +726,13 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "xml5ever",
 ]
 
 [[package]]
 name = "crawlee-http-client"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#19099a1a8e509de2c723feab1f2fec2c7c032025"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#e965e689061b6ffba7c801d5f493f0e66b9ed024"
 dependencies = [
  "async-trait",
  "bytes",
@@ -753,11 +771,11 @@ dependencies = [
 [[package]]
 name = "crawlee-utils"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#19099a1a8e509de2c723feab1f2fec2c7c032025"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#e965e689061b6ffba7c801d5f493f0e66b9ed024"
 dependencies = [
  "chrono",
+ "fancy-regex",
  "flate2",
- "globset",
  "lol_html",
  "psl",
  "quick-xml 0.42.0",
@@ -1016,6 +1034,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
 
 [[package]]
+name = "fancy-regex"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
+dependencies = [
+ "bit-set",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1268,19 +1297,6 @@ name = "gimli"
 version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
-
-[[package]]
-name = "globset"
-version = "0.4.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07c34a9410465b45bd9787443bc7370f37735bad04b0f0cd57ff1a3186c98988"
-dependencies = [
- "aho-corasick",
- "bstr",
- "log",
- "regex-automata",
- "regex-syntax",
-]
 
 [[package]]
 name = "h2"
@@ -1728,6 +1744,16 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "json5"
+version = "1.3.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c1d229cedc4e210dd2e2a6cdc59e36ce28e7338fb69367d0d2566e26de7d599"
+dependencies = [
+ "serde",
+ "ucd-trie",
 ]
 
 [[package]]
@@ -3457,6 +3483,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "ucd-trie"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f20bdbfc9915686faa18fb5bbe8b4552778505defbf9f12289beefbc44092a6"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3933,6 +3965,16 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "xml5ever"
+version = "0.39.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ab627f34ff61b80d756180d556f9c68801d836d271b3b8c094504ceca69d221"
+dependencies = [
+ "log",
+ "markup5ever",
+]
 
 [[package]]
 name = "yoke"

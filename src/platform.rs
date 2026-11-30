@@ -9,7 +9,7 @@ use apify_client::models::{ActorRun, Webhook};
 use apify_client::{
     ActorStartOptions, ApifyClient, ApifyClientError, ApifyClientResult, RunResurrectOptions, TaskStartOptions,
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use crawlee::core::{SerdeState, StorageResult};
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -132,99 +132,7 @@ pub struct WebhookOptions {
     pub is_apify_integration: Option<bool>,
 }
 
-/// The environment of a run, from the variables the platform sets (`Actor.getEnv()` in JS).
-/// `ACTOR_*` variables are read before their `APIFY_*` predecessors.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ApifyEnv {
-    pub actor_id: Option<String>,
-    pub actor_run_id: Option<String>,
-    pub actor_task_id: Option<String>,
-    pub actor_build_id: Option<String>,
-    pub actor_build_number: Option<String>,
-    pub actor_build_tags: Option<String>,
-    pub actor_events_websocket_url: Option<String>,
-    pub actor_max_paid_dataset_items: Option<i64>,
-    pub actor_max_total_charge_usd: Option<f64>,
-    pub actor_permission_level: Option<String>,
-    pub actor_standby_url: Option<String>,
-    pub actor_web_server_port: Option<i64>,
-    pub actor_web_server_url: Option<String>,
-    pub api_base_url: Option<String>,
-    pub api_public_base_url: Option<String>,
-    pub default_dataset_id: Option<String>,
-    pub default_key_value_store_id: Option<String>,
-    pub default_request_queue_id: Option<String>,
-    pub input_key: Option<String>,
-    pub is_at_home: bool,
-    pub memory_mbytes: Option<i64>,
-    pub meta_origin: Option<String>,
-    pub proxy_hostname: Option<String>,
-    pub proxy_password: Option<String>,
-    pub proxy_port: Option<i64>,
-    pub proxy_status_url: Option<String>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub timeout_at: Option<DateTime<Utc>>,
-    pub token: Option<String>,
-    pub user_id: Option<String>,
-    /// Whether the user who started the run is paying. `false` when not set.
-    pub user_is_paying: bool,
-}
-
-impl ApifyEnv {
-    pub fn from_env() -> Self {
-        Self::from_vars(|name| std::env::var(name).ok())
-    }
-
-    pub fn from_vars(env: impl Fn(&str) -> Option<String>) -> Self {
-        let var = |names: &[&str]| names.iter().find_map(|name| env(name).filter(|value| !value.is_empty()));
-        let int = |names: &[&str]| var(names).and_then(|value| value.trim().parse().ok());
-        let date = |names: &[&str]| {
-            var(names).and_then(|value| DateTime::parse_from_rfc3339(&value).ok()).map(|date| date.with_timezone(&Utc))
-        };
-        ApifyEnv {
-            actor_id: var(&["ACTOR_ID", "APIFY_ACTOR_ID"]),
-            actor_run_id: var(&["ACTOR_RUN_ID", "APIFY_ACTOR_RUN_ID"]),
-            actor_task_id: var(&["ACTOR_TASK_ID", "APIFY_ACTOR_TASK_ID"]),
-            actor_build_id: var(&["ACTOR_BUILD_ID", "APIFY_ACTOR_BUILD_ID"]),
-            actor_build_number: var(&["ACTOR_BUILD_NUMBER", "APIFY_ACTOR_BUILD_NUMBER"]),
-            actor_build_tags: var(&["ACTOR_BUILD_TAGS"]),
-            actor_events_websocket_url: var(&["ACTOR_EVENTS_WEBSOCKET_URL", "APIFY_ACTOR_EVENTS_WS_URL"]),
-            actor_max_paid_dataset_items: int(&["ACTOR_MAX_PAID_DATASET_ITEMS"]),
-            actor_max_total_charge_usd: var(&["ACTOR_MAX_TOTAL_CHARGE_USD"]).and_then(|v| v.trim().parse().ok()),
-            actor_permission_level: var(&["ACTOR_PERMISSION_LEVEL"]),
-            actor_standby_url: var(&["ACTOR_STANDBY_URL"]),
-            actor_web_server_port: int(&["ACTOR_WEB_SERVER_PORT", "APIFY_CONTAINER_PORT"]),
-            actor_web_server_url: var(&["ACTOR_WEB_SERVER_URL", "APIFY_CONTAINER_URL"]),
-            api_base_url: var(&["APIFY_API_BASE_URL"]),
-            api_public_base_url: var(&["APIFY_API_PUBLIC_BASE_URL"]),
-            default_dataset_id: var(&["ACTOR_DEFAULT_DATASET_ID", "APIFY_DEFAULT_DATASET_ID"]),
-            default_key_value_store_id: var(&["ACTOR_DEFAULT_KEY_VALUE_STORE_ID", "APIFY_DEFAULT_KEY_VALUE_STORE_ID"]),
-            default_request_queue_id: var(&["ACTOR_DEFAULT_REQUEST_QUEUE_ID", "APIFY_DEFAULT_REQUEST_QUEUE_ID"]),
-            input_key: var(&["ACTOR_INPUT_KEY", "APIFY_INPUT_KEY"]),
-            is_at_home: var(&["APIFY_IS_AT_HOME"])
-                .is_some_and(|value| !matches!(value.to_ascii_lowercase().as_str(), "0" | "false")),
-            memory_mbytes: int(&["ACTOR_MEMORY_MBYTES", "APIFY_MEMORY_MBYTES"]),
-            meta_origin: var(&["APIFY_META_ORIGIN"]),
-            proxy_hostname: var(&["APIFY_PROXY_HOSTNAME"]),
-            proxy_password: var(&["APIFY_PROXY_PASSWORD"]),
-            proxy_port: int(&["APIFY_PROXY_PORT"]),
-            proxy_status_url: var(&["APIFY_PROXY_STATUS_URL"]),
-            started_at: date(&["ACTOR_STARTED_AT", "APIFY_STARTED_AT"]),
-            timeout_at: date(&["ACTOR_TIMEOUT_AT", "APIFY_TIMEOUT_AT"]),
-            token: var(&["APIFY_TOKEN"]),
-            user_id: var(&["APIFY_USER_ID"]),
-            user_is_paying: var(&["APIFY_USER_IS_PAYING"])
-                .is_some_and(|value| crate::configuration::parse_bool(&value)),
-        }
-    }
-}
-
 impl Actor {
-    /// The environment of the run.
-    pub fn get_env() -> ApifyEnv {
-        ApifyEnv::from_env()
-    }
-
     fn client_for(token: Option<&str>) -> ApifyClient {
         match token {
             Some(token) => Self::new_client(token),
@@ -234,7 +142,7 @@ impl Actor {
 
     /// What remains of this run's timeout, on the platform.
     fn remaining_time_secs() -> Option<i64> {
-        let timeout_at = Self::get_env().timeout_at.filter(|_| Self::is_at_home());
+        let timeout_at = Self::configuration().timeout_at.filter(|_| Self::is_at_home());
         let Some(timeout_at) = timeout_at else {
             tracing::warn!(
                 "Using `inherit` argument is only possible when the Actor is running on the Apify platform and when \
@@ -390,7 +298,7 @@ impl Actor {
     /// the runs started before a migration or resurrection of this run. Each client is of the
     /// current run under its name, with the token it was started with in this process. The
     /// tracked runs, with the runs replaced under each name, are kept in the default key-value
-    /// store under `__ACTOR_CHILD_RUNS`.
+    /// store under `APIFY_ACTOR_CHILD_RUNS`.
     pub fn child_runs() -> IndexMap<String, RunClient> {
         Self::child_run_tracker().run_clients(Self::client())
     }
@@ -473,36 +381,5 @@ fn task_start_options(start: ActorStartOptions) -> TaskStartOptions {
         restart_on_error: start.restart_on_error,
         webhooks: start.webhooks,
         wait_for_resources: start.wait_for_resources,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn env_reads_actor_variables_first() {
-        let env = ApifyEnv::from_vars(|name| {
-            match name {
-                "ACTOR_RUN_ID" => Some("actor-run"),
-                "APIFY_ACTOR_RUN_ID" => Some("apify-run"),
-                "APIFY_DEFAULT_DATASET_ID" => Some("legacy-dataset"),
-                "ACTOR_MEMORY_MBYTES" => Some("4096"),
-                "ACTOR_TIMEOUT_AT" => Some("2026-01-01T10:00:00.000Z"),
-                "APIFY_IS_AT_HOME" => Some("1"),
-                "APIFY_USER_IS_PAYING" => Some("true"),
-                _ => None,
-            }
-            .map(str::to_owned)
-        });
-        assert_eq!(env.actor_run_id.as_deref(), Some("actor-run"));
-        assert_eq!(env.default_dataset_id.as_deref(), Some("legacy-dataset"), "the APIFY_ variable is the fallback");
-        assert_eq!(env.memory_mbytes, Some(4096));
-        assert_eq!(env.timeout_at.unwrap().to_rfc3339(), "2026-01-01T10:00:00+00:00");
-        assert!(env.is_at_home);
-        assert!(env.user_is_paying);
-        assert_eq!(env.token, None);
-        assert!(!ApifyEnv::from_vars(|_| None).user_is_paying, "false when not set");
-        assert!(!ApifyEnv::from_vars(|name| (name == "APIFY_USER_IS_PAYING").then(|| "0".to_owned())).user_is_paying);
     }
 }

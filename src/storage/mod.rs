@@ -34,7 +34,7 @@ pub use self::request_queue::RequestQueueAccess;
 /// The alias Crawlee for JS opens the default storage under.
 pub const DEFAULT_STORAGE_ALIAS: &str = "__default__";
 /// The record of the default key-value store holding a run's alias → storage id mapping.
-const ALIAS_MAPPING_RECORD_KEY: &str = "__STORAGE_ALIASES_MAPPING";
+const ALIAS_MAPPING_RECORD_KEY: &str = "APIFY_STORAGE_ALIASES_MAPPING";
 /// The longest client key the request queue API accepts.
 const MAX_CLIENT_KEY_LENGTH: usize = 32;
 
@@ -123,7 +123,7 @@ impl DropHook {
 ///   storage, from [`Configuration`];
 /// - an alias is the storage the Actor's schema declares for it (`ACTOR_STORAGES_JSON`), or else
 ///   an unnamed storage of its own. On the platform the aliases are remembered in the
-///   `__STORAGE_ALIASES_MAPPING` record of the default key-value store, so a migrated run
+///   `APIFY_STORAGE_ALIASES_MAPPING` record of the default key-value store, so a migrated run
 ///   reopens the same storages.
 ///
 /// With [`spill_default_request_queue_after`](Self::spill_default_request_queue_after), the run's

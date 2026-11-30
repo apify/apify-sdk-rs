@@ -211,7 +211,7 @@ async fn named_child_runs_are_reused_resurrected_or_replaced_after_a_restart() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("RUNS child-1 child-4 child-3"), "{stdout}");
     assert_eq!(starts(&api)[3..], ["/v2/actor-runs/child-1/resurrect", "/v2/actor-tasks/user~b/runs"]);
-    let (stored, _) = api.record(DEFAULT_STORE, "__ACTOR_CHILD_RUNS").unwrap();
+    let (stored, _) = api.record(DEFAULT_STORE, "APIFY_ACTOR_CHILD_RUNS").unwrap();
     let stored: Value = serde_json::from_slice(&stored).unwrap();
     assert_eq!(stored["a"]["status"], "RUNNING");
     assert_eq!(stored["b"]["runId"], "child-4");
@@ -244,7 +244,7 @@ async fn a_tracked_run_the_api_no_longer_returns_is_replaced_and_kept_as_lost() 
     assert!(stdout.contains("RUNS child-4 child-2 child-3"), "{stdout}");
     // A run started moments ago may not be on every API replica yet: the 404 is retried first.
     assert_eq!(api.count_calls("GET /v2/actor-runs/child-1"), 13);
-    let (stored, _) = api.record(DEFAULT_STORE, "__ACTOR_CHILD_RUNS").unwrap();
+    let (stored, _) = api.record(DEFAULT_STORE, "APIFY_ACTOR_CHILD_RUNS").unwrap();
     let stored: Value = serde_json::from_slice(&stored).unwrap();
     assert_eq!(stored["a"]["runId"], "child-4");
     assert_eq!(stored["a"]["history"][0]["runId"], "child-1");
@@ -306,7 +306,7 @@ async fn child_runs_started_with_abort_with_parent_are_aborted_gracefully_with_t
     assert_eq!(aborts.len(), 1, "{aborts:?}");
     assert_eq!(aborts[0].0, "/v2/actor-runs/child-1/abort");
     assert_eq!(aborts[0].1.get("gracefully").map(String::as_str), Some("1"));
-    let (stored, _) = api.record(DEFAULT_STORE, "__ACTOR_CHILD_RUNS").unwrap();
+    let (stored, _) = api.record(DEFAULT_STORE, "APIFY_ACTOR_CHILD_RUNS").unwrap();
     let stored: Value = serde_json::from_slice(&stored).unwrap();
     assert_eq!(stored["a"]["abortWithParent"], true);
     assert_eq!(stored["b"]["abortWithParent"], false);
@@ -779,16 +779,12 @@ async fn a_push_to_a_deleted_dataset_fails_as_not_found() {
 #[tokio::test]
 async fn local_pay_per_event_runs_log_their_charges() {
     let dir = tempfile::tempdir().unwrap();
-    let vars = [
-        ("ACTOR_TEST_PAY_PER_EVENT", "1".to_owned()),
-        ("ACTOR_USE_CHARGING_LOG_DATASET", "1".to_owned()),
-        ("ACTOR_MAX_TOTAL_CHARGE_USD", "3".to_owned()),
-    ];
+    let vars = [("ACTOR_TEST_PAY_PER_EVENT", "1".to_owned()), ("ACTOR_MAX_TOTAL_CHARGE_USD", "3".to_owned())];
     assert_exit(&run_child("ppe-local", &vars, dir.path()).await, 0);
     let items = std::fs::read_dir(dir.path().join("storage/datasets/default")).unwrap().count() - 1;
     assert_eq!(items, 3, "every event costs 1 locally");
     let log: Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.path().join("storage/datasets/charging_log/000000001.json")).unwrap(),
+        &std::fs::read_to_string(dir.path().join("storage/datasets/charging-log/000000001.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(log["eventName"], "apify-default-dataset-item");
@@ -921,7 +917,7 @@ async fn an_unreachable_events_websocket_fails_the_init_with_92() {
 #[tokio::test]
 async fn malformed_tracked_child_runs_fail_the_init_with_92() {
     let api = FakeApi::start().await;
-    api.put_record(DEFAULT_STORE, "__ACTOR_CHILD_RUNS", br#"["not", "a map"]"#, "application/json; charset=utf-8");
+    api.put_record(DEFAULT_STORE, "APIFY_ACTOR_CHILD_RUNS", br#"["not", "a map"]"#, "application/json; charset=utf-8");
     let dir = tempfile::tempdir().unwrap();
     let output = run_child("echo", &platform_env(&api, None), dir.path()).await;
     assert_exit(&output, 92);
@@ -1027,6 +1023,13 @@ async fn a_slow_or_refused_status_message_is_logged_and_skipped() {
 #[test]
 fn child() {
     let Ok(scenario) = std::env::var(SCENARIO) else { return };
+    // On a thread with a large stack: in debug builds, polling the `match` of all the scenarios
+    // takes about 1.5 MiB of stack, close to the 2 MiB of the test thread.
+    let thread = std::thread::Builder::new().stack_size(16 << 20).spawn(move || run_scenario(scenario));
+    thread.unwrap().join().unwrap();
+}
+
+fn run_scenario(scenario: String) {
     if scenario == "log" {
         let options = apify::log::LogOptions { crates: vec!["my_actor".to_owned()], buffer_startup_debug: true };
         apify::log::init(options).unwrap();

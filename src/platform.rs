@@ -390,7 +390,7 @@ impl Actor {
     /// the runs started before a migration or resurrection of this run. Each client is of the
     /// current run under its name, with the token it was started with in this process. The
     /// tracked runs, with the runs replaced under each name, are kept in the default key-value
-    /// store under `__ACTOR_CHILD_RUNS`.
+    /// store under `APIFY_ACTOR_CHILD_RUNS`.
     pub fn child_runs() -> IndexMap<String, RunClient> {
         Self::child_run_tracker().run_clients(Self::client())
     }

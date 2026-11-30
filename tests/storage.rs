@@ -209,7 +209,7 @@ async fn names_and_aliases_resolve_to_platform_storages() {
     assert_eq!(api.count_calls("POST /v2/datasets"), calls, "resolved once per process");
 
     // The mapping survives a migration: a new process reopens the same storage.
-    let (mapping, _) = api.record(DEFAULT_STORE, "__STORAGE_ALIASES_MAPPING").unwrap();
+    let (mapping, _) = api.record(DEFAULT_STORE, "APIFY_STORAGE_ALIASES_MAPPING").unwrap();
     let mapping: Value = serde_json::from_slice(&mapping).unwrap();
     assert_eq!(mapping.as_object().unwrap().len(), 1);
     let migrated = Services::new(Arc::new(ApifyStorageBackend::new(configuration(&api, true))));
@@ -288,10 +288,10 @@ async fn aliases_declared_in_the_actor_schema_and_off_the_platform() {
     assert_ne!(replacement_id, DEFAULT_DATASET);
 
     // Off the platform (a `force_cloud` storage), aliases are not remembered.
-    let mapping = api.record(DEFAULT_STORE, "__STORAGE_ALIASES_MAPPING");
+    let mapping = api.record(DEFAULT_STORE, "APIFY_STORAGE_ALIASES_MAPPING");
     let local = Services::new(Arc::new(ApifyStorageBackend::new(configuration(&api, false))));
     local.open_dataset(&StorageIdentifier::alias("scratch")).await.unwrap();
-    assert_eq!(api.record(DEFAULT_STORE, "__STORAGE_ALIASES_MAPPING"), mapping);
+    assert_eq!(api.record(DEFAULT_STORE, "APIFY_STORAGE_ALIASES_MAPPING"), mapping);
 
     let backend = ApifyStorageBackend::new(configuration(&api, false));
     use crawlee::core::StorageBackend as _;

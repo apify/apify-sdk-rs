@@ -80,8 +80,6 @@ pub struct Configuration {
     pub meta_origin: Option<String>,
     /// `ACTOR_TEST_PAY_PER_EVENT`: simulate pay-per-event charging locally.
     pub test_pay_per_event: bool,
-    /// `ACTOR_USE_CHARGING_LOG_DATASET`: log simulated charges to a dataset.
-    pub use_charging_log_dataset: bool,
     /// `APIFY_ACTOR_PRICING_INFO`: JSON set by the platform.
     pub actor_pricing_info: Option<String>,
     /// `APIFY_CHARGED_ACTOR_EVENT_COUNTS`: JSON set by the platform.
@@ -260,11 +258,6 @@ impl Configuration {
             max_total_charge_usd,
             meta_origin: sources.string(&["APIFY_META_ORIGIN"], "metaOrigin"),
             test_pay_per_event: sources.bool_or(&["ACTOR_TEST_PAY_PER_EVENT"], "testPayPerEvent", false),
-            use_charging_log_dataset: sources.bool_or(
-                &["ACTOR_USE_CHARGING_LOG_DATASET"],
-                "useChargingLogDataset",
-                false,
-            ),
             actor_pricing_info: sources.string(&["APIFY_ACTOR_PRICING_INFO"], "actorPricingInfo"),
             charged_event_counts: sources.string(&["APIFY_CHARGED_ACTOR_EVENT_COUNTS"], "chargedEventCounts"),
             actor_storages_json: sources.string(&["ACTOR_STORAGES_JSON"], "actorStoragesJson"),

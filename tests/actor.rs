@@ -779,16 +779,12 @@ async fn a_push_to_a_deleted_dataset_fails_as_not_found() {
 #[tokio::test]
 async fn local_pay_per_event_runs_log_their_charges() {
     let dir = tempfile::tempdir().unwrap();
-    let vars = [
-        ("ACTOR_TEST_PAY_PER_EVENT", "1".to_owned()),
-        ("ACTOR_USE_CHARGING_LOG_DATASET", "1".to_owned()),
-        ("ACTOR_MAX_TOTAL_CHARGE_USD", "3".to_owned()),
-    ];
+    let vars = [("ACTOR_TEST_PAY_PER_EVENT", "1".to_owned()), ("ACTOR_MAX_TOTAL_CHARGE_USD", "3".to_owned())];
     assert_exit(&run_child("ppe-local", &vars, dir.path()).await, 0);
     let items = std::fs::read_dir(dir.path().join("storage/datasets/default")).unwrap().count() - 1;
     assert_eq!(items, 3, "every event costs 1 locally");
     let log: Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.path().join("storage/datasets/charging_log/000000001.json")).unwrap(),
+        &std::fs::read_to_string(dir.path().join("storage/datasets/charging-log/000000001.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(log["eventName"], "apify-default-dataset-item");

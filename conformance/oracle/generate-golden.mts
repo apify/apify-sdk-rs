@@ -54,7 +54,7 @@ const CONFIGURATION_FIELDS = [
     'inputKey', 'metamorphAfterSleepMillis', 'actorEventsWsUrl', 'actorId', 'actorRunId', 'actorTaskId',
     'containerPort', 'containerUrl', 'standbyPort', 'standbyUrl', 'proxyHostname', 'proxyPassword', 'proxyPort',
     'proxyStatusUrl', 'isAtHome', 'userId', 'userIsPaying', 'actorPermissionLevel', 'maxTotalChargeUsd',
-    'metaOrigin', 'testPayPerEvent', 'useChargingLogDataset', 'actorPricingInfo', 'chargedEventCounts',
+    'metaOrigin', 'testPayPerEvent', 'actorPricingInfo', 'chargedEventCounts',
     'actorStoragesJson', 'inputSecretsPrivateKeyFile', 'inputSecretsPrivateKeyPassphrase', 'memoryMbytes',
     'availableMemoryRatio', 'persistStateIntervalMillis', 'purgeOnStart', 'persistStorage', 'storageDir',
 ];

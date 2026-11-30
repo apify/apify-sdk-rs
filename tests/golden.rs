@@ -134,7 +134,7 @@ fn pseudo_urls() {
         let regex = apify::url_filters::purl_to_regex(case["purl"].as_str().unwrap()).unwrap();
         for pair in case["matches"].as_array().unwrap() {
             let (url, expected) = (pair[0].as_str().unwrap(), pair[1].as_bool().unwrap());
-            assert_eq!(regex.is_match(url), expected, "{} on {url}", case["purl"]);
+            assert_eq!(regex.is_match(url).unwrap(), expected, "{} on {url}", case["purl"]);
         }
     }
 }

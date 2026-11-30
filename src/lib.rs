@@ -37,7 +37,7 @@ pub use crate::client::{RateLimitCounter, new_client};
 pub use crate::configuration::Configuration;
 pub use crate::input::{ActorInputError, ActorInputErrorCode, Input};
 pub use crate::platform::{
-    AbortOptions, ApifyEnv, CallOptions, MetamorphOptions, ResurrectOptions, RunLog, RunTimeout, WebhookOptions,
+    AbortOptions, CallOptions, MetamorphOptions, ResurrectOptions, RunLog, RunTimeout, WebhookOptions,
 };
 pub use crate::proxy::{ProxyConfiguration, ProxyConfigurationOptions};
 pub use crate::push::{InvalidItem, OnInvalidItems, PushError, PushOptions, PushResult};

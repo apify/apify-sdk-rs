@@ -1023,6 +1023,13 @@ async fn a_slow_or_refused_status_message_is_logged_and_skipped() {
 #[test]
 fn child() {
     let Ok(scenario) = std::env::var(SCENARIO) else { return };
+    // On a thread with a large stack: in debug builds, polling the `match` of all the scenarios
+    // takes about 1.5 MiB of stack, close to the 2 MiB of the test thread.
+    let thread = std::thread::Builder::new().stack_size(16 << 20).spawn(move || run_scenario(scenario));
+    thread.unwrap().join().unwrap();
+}
+
+fn run_scenario(scenario: String) {
     if scenario == "log" {
         let options = apify::log::LogOptions { crates: vec!["my_actor".to_owned()], buffer_startup_debug: true };
         apify::log::init(options).unwrap();

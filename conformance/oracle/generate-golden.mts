@@ -57,6 +57,8 @@ const CONFIGURATION_FIELDS = [
     'metaOrigin', 'testPayPerEvent', 'actorPricingInfo', 'chargedEventCounts',
     'actorStoragesJson', 'inputSecretsPrivateKeyFile', 'inputSecretsPrivateKeyPassphrase', 'memoryMbytes',
     'availableMemoryRatio', 'persistStateIntervalMillis', 'purgeOnStart', 'persistStorage', 'storageDir',
+    'actorBuildId', 'actorBuildNumber', 'actorBuildTags', 'actorFullName', 'workflowKey', 'startedAt', 'timeoutAt',
+    'maxPaidDatasetItems', 'dedicatedCpus',
 ];
 
 const configurationCases: Record<string, string>[] = [
@@ -72,7 +74,7 @@ const configurationCases: Record<string, string>[] = [
         APIFY_ACTOR_EVENTS_WS_URL: 'ws://legacy', APIFY_ACTOR_ID: 'legacy-actor', ACTOR_TASK_ID: 'task',
     },
     { CRAWLEE_INPUT_KEY: 'CRAWLEE_INPUT', APIFY_MEMORY_MBYTES: '2048', CRAWLEE_MEMORY_MBYTES: '1024' },
-    { ACTOR_MAX_TOTAL_CHARGE_USD: '0' },
+    { ACTOR_MAX_TOTAL_CHARGE_USD: '0', ACTOR_MAX_PAID_DATASET_ITEMS: '1000' },
     { ACTOR_MAX_TOTAL_CHARGE_USD: '12.5', ACTOR_TEST_PAY_PER_EVENT: 'true', ACTOR_USE_CHARGING_LOG_DATASET: '1' },
     {
         APIFY_PROXY_HOSTNAME: 'proxy.local', APIFY_PROXY_PORT: '9000', APIFY_PROXY_PASSWORD: 'pw',
@@ -84,6 +86,13 @@ const configurationCases: Record<string, string>[] = [
     },
     { APIFY_TEST_PERSIST_INTERVAL_MILLIS: '2000', ACTOR_WEB_SERVER_PORT: '8080', APIFY_CONTAINER_URL: 'http://c' },
     { APIFY_METAMORPH_AFTER_SLEEP_MILLIS: '10', ACTOR_STANDBY_PORT: '5000', ACTOR_STANDBY_URL: 'http://standby' },
+    {
+        ACTOR_BUILD_ID: 'build', APIFY_ACTOR_BUILD_ID: 'legacy-build', APIFY_ACTOR_BUILD_NUMBER: '0.1.23',
+        ACTOR_BUILD_TAGS: ' latest, ,beta ', ACTOR_FULL_NAME: 'user/actor', APIFY_WORKFLOW_KEY: 'workflow',
+        APIFY_STARTED_AT: '2017-01-01T00:00:00.000Z', ACTOR_TIMEOUT_AT: '2017-01-01T01:00:00.000Z',
+        APIFY_TIMEOUT_AT: '2018-01-01T01:00:00.000Z', APIFY_ACTOR_MAX_PAID_DATASET_ITEMS: '1000',
+        APIFY_DEDICATED_CPUS: '2.5',
+    },
 ];
 
 write(

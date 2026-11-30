@@ -86,8 +86,9 @@ These differences exist to make runs cheaper or faster.
 - **"At home" has one source.** The JS SDK reads `APIFY_IS_AT_HOME` both through `Configuration`
   (coerced like a boolean, so `0` and `false` are false) and directly with `!!process.env[...]` (so
   any non-empty value is true). Here it is always `Configuration::is_at_home`.
-- **Invalid numbers are ignored.** A value such as `APIFY_PROXY_PORT=abc` falls back to the default
-  with a warning. The JS SDK throws when the configuration is constructed.
+- **Invalid numbers and dates are ignored.** A value such as `APIFY_PROXY_PORT=abc` or
+  `ACTOR_STARTED_AT=yesterday` falls back to the default with a warning. The JS SDK throws when the
+  configuration is constructed. Dates are read as RFC 3339, which the platform sets.
 
 ## Storages
 
@@ -106,9 +107,6 @@ These differences exist to make runs cheaper or faster.
 - **The Actor's functions panic before `Actor::init()`.** Calling them first is a bug in the code;
   the JS SDK warns and continues with an uninitialized Actor. `Actor::on` and `Actor::off` are the
   exception: as in JS, listeners added before `init` are queued and attached by it.
-- **`get_env` falls back to the `APIFY_*` variables.** The JS SDK reads both generations of
-  variables into one object, and a missing `ACTOR_*` variable overwrites its `APIFY_*` predecessor
-  with `null`. Here the `ACTOR_*` variable is read first and the `APIFY_*` one is the fallback.
 - **`use_state` uses the Actor's services.** The JS SDK opens the store with the global
   configuration, whatever the Actor was configured with.
 - **Pushes that handle the rejections of the dataset's schema (extra).** When a dataset's schema

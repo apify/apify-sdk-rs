@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 
 /// Settings of an Actor run. [`crawlee`](Self::crawlee) holds the crawlee-rs settings, resolved
@@ -48,6 +49,24 @@ pub struct Configuration {
     pub actor_run_id: Option<String>,
     /// `ACTOR_TASK_ID`, `APIFY_ACTOR_TASK_ID`.
     pub actor_task_id: Option<String>,
+    /// `ACTOR_BUILD_ID`, `APIFY_ACTOR_BUILD_ID`.
+    pub actor_build_id: Option<String>,
+    /// `ACTOR_BUILD_NUMBER`, `APIFY_ACTOR_BUILD_NUMBER`.
+    pub actor_build_number: Option<String>,
+    /// `ACTOR_BUILD_TAGS`, comma-separated.
+    pub actor_build_tags: Option<Vec<String>>,
+    /// `ACTOR_FULL_NAME`: `username/actor-name`.
+    pub actor_full_name: Option<String>,
+    /// `APIFY_WORKFLOW_KEY`.
+    pub workflow_key: Option<String>,
+    /// `ACTOR_STARTED_AT`, `APIFY_STARTED_AT`: when the run started.
+    pub started_at: Option<DateTime<Utc>>,
+    /// `ACTOR_TIMEOUT_AT`, `APIFY_TIMEOUT_AT`: when the run times out.
+    pub timeout_at: Option<DateTime<Utc>>,
+    /// `ACTOR_MAX_PAID_DATASET_ITEMS`.
+    pub max_paid_dataset_items: Option<u64>,
+    /// `APIFY_DEDICATED_CPUS`.
+    pub dedicated_cpus: Option<f64>,
     /// `ACTOR_WEB_SERVER_PORT`, `APIFY_CONTAINER_PORT`, default 4321.
     pub container_port: u16,
     /// `ACTOR_WEB_SERVER_URL`, `APIFY_CONTAINER_URL`, default `http://localhost:4321`.
@@ -141,6 +160,24 @@ impl<E: Fn(&str) -> Option<String>> Sources<E> {
         self.string(names, key).unwrap_or_else(|| default.to_owned())
     }
 
+    /// Unparsable dates are ignored with a warning, as numbers are (the JS SDK throws).
+    fn date(&self, names: &[&str], key: &str) -> Option<DateTime<Utc>> {
+        let value = self.string(names, key)?;
+        match DateTime::parse_from_rfc3339(value.trim()) {
+            Ok(date) => Some(date.with_timezone(&Utc)),
+            Err(_) => {
+                tracing::warn!("Ignoring the invalid value {value:?} of the '{key}' configuration option");
+                None
+            }
+        }
+    }
+
+    /// A comma-separated list, without empty items.
+    fn list(&self, names: &[&str], key: &str) -> Option<Vec<String>> {
+        let value = self.string(names, key)?;
+        Some(value.split(',').map(str::trim).filter(|item| !item.is_empty()).map(str::to_owned).collect())
+    }
+
     fn bool_or(&self, names: &[&str], key: &str, default: bool) -> bool {
         self.string(names, key).map_or(default, |value| parse_bool(&value))
     }
@@ -230,6 +267,15 @@ impl Configuration {
             actor_id: sources.string(&["ACTOR_ID", "APIFY_ACTOR_ID"], "actorId"),
             actor_run_id: sources.string(&["ACTOR_RUN_ID", "APIFY_ACTOR_RUN_ID"], "actorRunId"),
             actor_task_id: sources.string(&["ACTOR_TASK_ID", "APIFY_ACTOR_TASK_ID"], "actorTaskId"),
+            actor_build_id: sources.string(&["ACTOR_BUILD_ID", "APIFY_ACTOR_BUILD_ID"], "actorBuildId"),
+            actor_build_number: sources.string(&["ACTOR_BUILD_NUMBER", "APIFY_ACTOR_BUILD_NUMBER"], "actorBuildNumber"),
+            actor_build_tags: sources.list(&["ACTOR_BUILD_TAGS"], "actorBuildTags"),
+            actor_full_name: sources.string(&["ACTOR_FULL_NAME"], "actorFullName"),
+            workflow_key: sources.string(&["APIFY_WORKFLOW_KEY"], "workflowKey"),
+            started_at: sources.date(&["ACTOR_STARTED_AT", "APIFY_STARTED_AT"], "startedAt"),
+            timeout_at: sources.date(&["ACTOR_TIMEOUT_AT", "APIFY_TIMEOUT_AT"], "timeoutAt"),
+            max_paid_dataset_items: sources.number(&["ACTOR_MAX_PAID_DATASET_ITEMS"], "maxPaidDatasetItems"),
+            dedicated_cpus: sources.number(&["APIFY_DEDICATED_CPUS"], "dedicatedCpus"),
             container_port: sources
                 .number(&["ACTOR_WEB_SERVER_PORT", "APIFY_CONTAINER_PORT"], "containerPort")
                 .unwrap_or(4321),
@@ -347,5 +393,41 @@ mod tests {
         assert_eq!(configuration(&[("ACTOR_MAX_TOTAL_CHARGE_USD", "0")], None).max_total_charge_usd, f64::INFINITY);
         assert_eq!(configuration(&[("ACTOR_MAX_TOTAL_CHARGE_USD", "1.5")], None).max_total_charge_usd, 1.5);
         assert_eq!(configuration(&[("ACTOR_MAX_TOTAL_CHARGE_USD", "lots")], None).max_total_charge_usd, f64::INFINITY);
+    }
+
+    #[test]
+    fn run_metadata() {
+        let unset = Configuration::default();
+        assert_eq!((unset.actor_build_id, unset.actor_build_tags, unset.started_at), (None, None, None));
+        assert_eq!((unset.max_paid_dataset_items, unset.dedicated_cpus), (None, None));
+
+        let config = configuration(
+            &[
+                ("ACTOR_BUILD_ID", "build-id"),
+                ("APIFY_ACTOR_BUILD_ID", "apify-build"),
+                ("APIFY_ACTOR_BUILD_NUMBER", "0.1.23"),
+                ("ACTOR_BUILD_TAGS", " latest, ,beta "),
+                ("ACTOR_FULL_NAME", "user/actor"),
+                ("APIFY_WORKFLOW_KEY", "workflow-key"),
+                ("APIFY_STARTED_AT", "2017-01-01T00:00:00.000Z"),
+                ("ACTOR_TIMEOUT_AT", "2017-01-01T01:00:00.000Z"),
+                ("APIFY_TIMEOUT_AT", "2018-01-01T01:00:00.000Z"),
+                ("ACTOR_MAX_PAID_DATASET_ITEMS", "1000"),
+                ("APIFY_DEDICATED_CPUS", "2.5"),
+            ],
+            None,
+        );
+        assert_eq!(config.actor_build_id.as_deref(), Some("build-id"), "ACTOR_* before APIFY_*");
+        assert_eq!(config.actor_build_number.as_deref(), Some("0.1.23"), "APIFY_* as the fallback");
+        assert_eq!(config.actor_build_tags, Some(vec!["latest".to_owned(), "beta".to_owned()]));
+        assert_eq!(config.actor_full_name.as_deref(), Some("user/actor"));
+        assert_eq!(config.workflow_key.as_deref(), Some("workflow-key"));
+        assert_eq!(config.started_at.unwrap().to_rfc3339(), "2017-01-01T00:00:00+00:00");
+        assert_eq!(config.timeout_at.unwrap().to_rfc3339(), "2017-01-01T01:00:00+00:00");
+        assert_eq!(config.max_paid_dataset_items, Some(1000));
+        assert_eq!(config.dedicated_cpus, Some(2.5));
+
+        let invalid = configuration(&[("ACTOR_STARTED_AT", "yesterday")], None);
+        assert_eq!(invalid.started_at, None, "ignored with a warning, as invalid numbers are");
     }
 }

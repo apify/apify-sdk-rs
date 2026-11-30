@@ -39,7 +39,16 @@
       "persistStateIntervalMillis": 60000,
       "purgeOnStart": true,
       "persistStorage": true,
-      "storageDir": "./storage"
+      "storageDir": "./storage",
+      "actorBuildId": null,
+      "actorBuildNumber": null,
+      "actorBuildTags": null,
+      "actorFullName": null,
+      "workflowKey": null,
+      "startedAt": null,
+      "timeoutAt": null,
+      "maxPaidDatasetItems": null,
+      "dedicatedCpus": null
     }
   },
   {
@@ -88,7 +97,16 @@
       "persistStateIntervalMillis": 60000,
       "purgeOnStart": true,
       "persistStorage": true,
-      "storageDir": "./storage"
+      "storageDir": "./storage",
+      "actorBuildId": null,
+      "actorBuildNumber": null,
+      "actorBuildTags": null,
+      "actorFullName": null,
+      "workflowKey": null,
+      "startedAt": null,
+      "timeoutAt": null,
+      "maxPaidDatasetItems": null,
+      "dedicatedCpus": null
     }
   },
   {
@@ -134,7 +152,16 @@
       "persistStateIntervalMillis": 60000,
       "purgeOnStart": true,
       "persistStorage": true,
-      "storageDir": "./storage"
+      "storageDir": "./storage",
+      "actorBuildId": null,
+      "actorBuildNumber": null,
+      "actorBuildTags": null,
+      "actorFullName": null,
+      "workflowKey": null,
+      "startedAt": null,
+      "timeoutAt": null,
+      "maxPaidDatasetItems": null,
+      "dedicatedCpus": null
     }
   },
   {
@@ -180,7 +207,16 @@
       "persistStateIntervalMillis": 60000,
       "purgeOnStart": true,
       "persistStorage": true,
-      "storageDir": "./storage"
+      "storageDir": "./storage",
+      "actorBuildId": null,
+      "actorBuildNumber": null,
+      "actorBuildTags": null,
+      "actorFullName": null,
+      "workflowKey": null,
+      "startedAt": null,
+      "timeoutAt": null,
+      "maxPaidDatasetItems": null,
+      "dedicatedCpus": null
     }
   },
   {
@@ -227,7 +263,16 @@
       "persistStateIntervalMillis": 60000,
       "purgeOnStart": true,
       "persistStorage": true,
-      "storageDir": "./storage"
+      "storageDir": "./storage",
+      "actorBuildId": null,
+      "actorBuildNumber": null,
+      "actorBuildTags": null,
+      "actorFullName": null,
+      "workflowKey": null,
+      "startedAt": null,
+      "timeoutAt": null,
+      "maxPaidDatasetItems": null,
+      "dedicatedCpus": null
     }
   },
   {
@@ -281,7 +326,16 @@
       "persistStateIntervalMillis": 60000,
       "purgeOnStart": true,
       "persistStorage": true,
-      "storageDir": "./storage"
+      "storageDir": "./storage",
+      "actorBuildId": null,
+      "actorBuildNumber": null,
+      "actorBuildTags": null,
+      "actorFullName": null,
+      "workflowKey": null,
+      "startedAt": null,
+      "timeoutAt": null,
+      "maxPaidDatasetItems": null,
+      "dedicatedCpus": null
     }
   },
   {
@@ -328,12 +382,22 @@
       "persistStateIntervalMillis": 60000,
       "purgeOnStart": true,
       "persistStorage": true,
-      "storageDir": "./storage"
+      "storageDir": "./storage",
+      "actorBuildId": null,
+      "actorBuildNumber": null,
+      "actorBuildTags": null,
+      "actorFullName": null,
+      "workflowKey": null,
+      "startedAt": null,
+      "timeoutAt": null,
+      "maxPaidDatasetItems": null,
+      "dedicatedCpus": null
     }
   },
   {
     "env": {
-      "ACTOR_MAX_TOTAL_CHARGE_USD": "0"
+      "ACTOR_MAX_TOTAL_CHARGE_USD": "0",
+      "ACTOR_MAX_PAID_DATASET_ITEMS": "1000"
     },
     "expected": {
       "token": null,
@@ -373,7 +437,16 @@
       "persistStateIntervalMillis": 60000,
       "purgeOnStart": true,
       "persistStorage": true,
-      "storageDir": "./storage"
+      "storageDir": "./storage",
+      "actorBuildId": null,
+      "actorBuildNumber": null,
+      "actorBuildTags": null,
+      "actorFullName": null,
+      "workflowKey": null,
+      "startedAt": null,
+      "timeoutAt": null,
+      "maxPaidDatasetItems": 1000,
+      "dedicatedCpus": null
     }
   },
   {
@@ -420,7 +493,16 @@
       "persistStateIntervalMillis": 60000,
       "purgeOnStart": true,
       "persistStorage": true,
-      "storageDir": "./storage"
+      "storageDir": "./storage",
+      "actorBuildId": null,
+      "actorBuildNumber": null,
+      "actorBuildTags": null,
+      "actorFullName": null,
+      "workflowKey": null,
+      "startedAt": null,
+      "timeoutAt": null,
+      "maxPaidDatasetItems": null,
+      "dedicatedCpus": null
     }
   },
   {
@@ -470,7 +552,16 @@
       "persistStateIntervalMillis": 60000,
       "purgeOnStart": true,
       "persistStorage": true,
-      "storageDir": "./storage"
+      "storageDir": "./storage",
+      "actorBuildId": null,
+      "actorBuildNumber": null,
+      "actorBuildTags": null,
+      "actorFullName": null,
+      "workflowKey": null,
+      "startedAt": null,
+      "timeoutAt": null,
+      "maxPaidDatasetItems": null,
+      "dedicatedCpus": null
     }
   },
   {
@@ -519,7 +610,16 @@
       "persistStateIntervalMillis": 1000,
       "purgeOnStart": false,
       "persistStorage": false,
-      "storageDir": "/tmp/s"
+      "storageDir": "/tmp/s",
+      "actorBuildId": null,
+      "actorBuildNumber": null,
+      "actorBuildTags": null,
+      "actorFullName": null,
+      "workflowKey": null,
+      "startedAt": null,
+      "timeoutAt": null,
+      "maxPaidDatasetItems": null,
+      "dedicatedCpus": null
     }
   },
   {
@@ -566,7 +666,16 @@
       "persistStateIntervalMillis": 2000,
       "purgeOnStart": true,
       "persistStorage": true,
-      "storageDir": "./storage"
+      "storageDir": "./storage",
+      "actorBuildId": null,
+      "actorBuildNumber": null,
+      "actorBuildTags": null,
+      "actorFullName": null,
+      "workflowKey": null,
+      "startedAt": null,
+      "timeoutAt": null,
+      "maxPaidDatasetItems": null,
+      "dedicatedCpus": null
     }
   },
   {
@@ -613,7 +722,83 @@
       "persistStateIntervalMillis": 60000,
       "purgeOnStart": true,
       "persistStorage": true,
-      "storageDir": "./storage"
+      "storageDir": "./storage",
+      "actorBuildId": null,
+      "actorBuildNumber": null,
+      "actorBuildTags": null,
+      "actorFullName": null,
+      "workflowKey": null,
+      "startedAt": null,
+      "timeoutAt": null,
+      "maxPaidDatasetItems": null,
+      "dedicatedCpus": null
+    }
+  },
+  {
+    "env": {
+      "ACTOR_BUILD_ID": "build",
+      "APIFY_ACTOR_BUILD_ID": "legacy-build",
+      "APIFY_ACTOR_BUILD_NUMBER": "0.1.23",
+      "ACTOR_BUILD_TAGS": " latest, ,beta ",
+      "ACTOR_FULL_NAME": "user/actor",
+      "APIFY_WORKFLOW_KEY": "workflow",
+      "APIFY_STARTED_AT": "2017-01-01T00:00:00.000Z",
+      "ACTOR_TIMEOUT_AT": "2017-01-01T01:00:00.000Z",
+      "APIFY_TIMEOUT_AT": "2018-01-01T01:00:00.000Z",
+      "APIFY_ACTOR_MAX_PAID_DATASET_ITEMS": "1000",
+      "APIFY_DEDICATED_CPUS": "2.5"
+    },
+    "expected": {
+      "token": null,
+      "apiBaseUrl": "https://api.apify.com/",
+      "apiPublicBaseUrl": "https://api.apify.com",
+      "defaultDatasetId": "default",
+      "defaultKeyValueStoreId": "default",
+      "defaultRequestQueueId": "default",
+      "inputKey": "INPUT",
+      "metamorphAfterSleepMillis": 300000,
+      "actorEventsWsUrl": null,
+      "actorId": null,
+      "actorRunId": null,
+      "actorTaskId": null,
+      "containerPort": 4321,
+      "containerUrl": "http://localhost:4321",
+      "standbyPort": 4321,
+      "standbyUrl": null,
+      "proxyHostname": "proxy.apify.com",
+      "proxyPassword": null,
+      "proxyPort": 8000,
+      "proxyStatusUrl": "http://proxy.apify.com",
+      "isAtHome": false,
+      "userId": null,
+      "userIsPaying": false,
+      "actorPermissionLevel": null,
+      "maxTotalChargeUsd": null,
+      "metaOrigin": null,
+      "testPayPerEvent": false,
+      "actorPricingInfo": null,
+      "chargedEventCounts": null,
+      "actorStoragesJson": null,
+      "inputSecretsPrivateKeyFile": null,
+      "inputSecretsPrivateKeyPassphrase": null,
+      "memoryMbytes": null,
+      "availableMemoryRatio": 0.25,
+      "persistStateIntervalMillis": 60000,
+      "purgeOnStart": true,
+      "persistStorage": true,
+      "storageDir": "./storage",
+      "actorBuildId": "build",
+      "actorBuildNumber": "0.1.23",
+      "actorBuildTags": [
+        "latest",
+        "beta"
+      ],
+      "actorFullName": "user/actor",
+      "workflowKey": "workflow",
+      "startedAt": "2017-01-01T00:00:00.000Z",
+      "timeoutAt": "2017-01-01T01:00:00.000Z",
+      "maxPaidDatasetItems": null,
+      "dedicatedCpus": 2.5
     }
   }
 ]

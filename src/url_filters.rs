@@ -3,9 +3,10 @@
 
 use crawlee::Request;
 use crawlee::utils::UrlPattern;
+use crawlee::utils::js::translate_regex;
 use crawlee::utils::patterns::UrlMatcher;
+use fancy_regex::Regex;
 use indexmap::IndexMap;
-use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -60,37 +61,45 @@ pub enum UrlFilterError {
 }
 
 /// The regular expression of a pseudo-URL: the URL, with `[regex]` sections, matched
-/// case-insensitively as a whole (`purlToRegExp` of `@apify/pseudo_url`).
+/// case-insensitively as a whole (`purlToRegExp` of `@apify/pseudo_url`). The sections are
+/// JavaScript regular expressions, as in JS: `\d` and `\w` are ASCII-only, a backreference or a
+/// look-around works.
 pub fn purl_to_regex(purl: &str) -> Result<Regex, UrlFilterError> {
+    let error = |message: String| UrlFilterError::PseudoUrl { purl: purl.to_owned(), message };
     let trimmed = purl.trim();
     if trimmed.is_empty() {
-        return Err(UrlFilterError::PseudoUrl {
-            purl: purl.to_owned(),
-            message: format!("Cannot parse PURL '{trimmed}': it must be an non-empty string"),
-        });
+        return Err(error(format!("Cannot parse PURL '{trimmed}': it must be an non-empty string")));
     }
     let mut regex = String::from("(?i)^");
+    let mut section = String::new();
     let mut open_brackets = 0usize;
     for ch in trimmed.chars() {
         if ch == '[' && {
             open_brackets += 1;
             open_brackets == 1
         } {
-            regex.push('(');
+            section.clear();
         } else if ch == ']' && open_brackets > 0 && {
             open_brackets -= 1;
             open_brackets == 0
         } {
+            regex.push('(');
+            regex.push_str(&translate_regex(&section, false));
             regex.push(')');
-        } else if open_brackets > 0 || ch.is_ascii_alphanumeric() {
-            // Inside a `[regex]` section, or a character that needs no escaping.
+        } else if open_brackets > 0 {
+            section.push(ch);
+        } else if ch.is_ascii_alphanumeric() {
             regex.push(ch);
         } else {
             regex.push_str(&format!("\\x{{{:02x}}}", ch as u32));
         }
     }
+    if open_brackets > 0 {
+        // An unclosed section: JS's `RegExp` gets `(` and the rest, which it rejects.
+        return Err(error("unterminated group".to_owned()));
+    }
     regex.push('$');
-    Regex::new(&regex).map_err(|err| UrlFilterError::PseudoUrl { purl: purl.to_owned(), message: err.to_string() })
+    Regex::new(&regex).map_err(|err| error(err.to_string()))
 }
 
 struct Pattern {
@@ -166,14 +175,28 @@ mod tests {
     #[test]
     fn pseudo_urls_match_like_js() {
         let purl = purl_to_regex("http://www.example.com/pages/[(\\w|-)*]").unwrap();
-        assert!(purl.is_match("http://www.example.com/pages/"));
-        assert!(purl.is_match("HTTP://WWW.EXAMPLE.COM/pages/my-awesome-page"));
-        assert!(!purl.is_match("http://www.example.com/pages/a/b"));
-        assert!(!purl.is_match("http://www-example.com/pages/"), "the dot is literal");
+        let matches = |regex: &Regex, url: &str| regex.is_match(url).unwrap();
+        assert!(matches(&purl, "http://www.example.com/pages/"));
+        assert!(matches(&purl, "HTTP://WWW.EXAMPLE.COM/pages/my-awesome-page"));
+        assert!(!matches(&purl, "http://www.example.com/pages/a/b"));
+        assert!(!matches(&purl, "http://www-example.com/pages/"), "the dot is literal");
         let query = purl_to_regex("http://www.example.com/search?do[\\x5B]load[\\x5D]=1").unwrap();
-        assert!(query.is_match("http://www.example.com/search?do[load]=1"));
-        assert_eq!(purl_to_regex("a.b[\\d+]").unwrap().as_str(), "(?i)^a\\x{2e}b(\\d+)$");
+        assert!(matches(&query, "http://www.example.com/search?do[load]=1"));
         assert!(purl_to_regex("  ").is_err());
+        assert!(purl_to_regex("http://a.dev/[(x]").is_err());
+
+        // The sections are JavaScript regular expressions: `\d` is ASCII-only, and look-arounds
+        // and backreferences work.
+        let digits = purl_to_regex("http://a.dev/[\\d+]").unwrap();
+        assert!(matches(&digits, "http://a.dev/42"));
+        assert!(!matches(&digits, "http://a.dev/\u{0664}\u{0662}"), "Arabic-Indic digits");
+        let lookahead = purl_to_regex("http://a.dev/[(?!admin)\\w+]").unwrap();
+        assert!(matches(&lookahead, "http://a.dev/blog"));
+        assert!(!matches(&lookahead, "http://a.dev/admin"));
+        // Group numbers count the group each section is wrapped in, as in JS.
+        let repeated = purl_to_regex("http://a.dev/[(\\w+)-\\2]").unwrap();
+        assert!(matches(&repeated, "http://a.dev/ab-ab"));
+        assert!(!matches(&repeated, "http://a.dev/ab-cd"));
     }
 
     #[test]

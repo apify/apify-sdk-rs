@@ -140,5 +140,3 @@ These differences exist to make runs cheaper or faster.
 - **Pseudo-URLs escape characters above U+00FF correctly.** `purlToRegExp` writes them as
   `\xHHHH`, which a JavaScript regex reads as `\xHH` followed by two literal characters, so such
   pseudo-URLs never match. Here they match the character.
-- **Pseudo-URL `[regex]` sections use the syntax of the `regex` crate.** Lookarounds and
-  backreferences of JavaScript regexes are not supported.

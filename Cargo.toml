@@ -36,6 +36,7 @@ md-5 = "0.10"
 pprof = { version = "0.15", default-features = false, features = ["flamegraph", "framehop-unwinder", "prost-codec"], optional = true }
 parking_lot = "0.12"
 rand = "0.9"
+fancy-regex = "0.20"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "gzip", "brotli", "deflate"] }
 serde = { version = "1", features = ["derive"] }

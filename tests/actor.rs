@@ -1657,7 +1657,7 @@ fn run_scenario(scenario: String) {
                 let storage = Arc::new(crawlee::core::MemoryStorageBackend::new());
                 Actor::init(apify::InitOptions { storage: Some(storage), ..apify::InitOptions::default() }).await.unwrap();
                 Actor::push_data(&json!({ "where": "memory" })).await.unwrap();
-                let cloud = apify::OpenOptions { force_cloud: true, ..apify::OpenOptions::default() };
+                let cloud = apify::OpenOptions { force_cloud: true };
                 let dataset = Actor::open_dataset(&crawlee::StorageIdentifier::Default, cloud).await.unwrap();
                 dataset.push_data(&json!({ "where": "cloud" })).await.unwrap();
                 Actor::exit(apify::ExitOptions::default()).await;

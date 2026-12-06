@@ -3,7 +3,6 @@
 use apify::crawlee::{EnqueueLinksOptions, HtmlContext, HtmlCrawler};
 use apify::{Actor, ExitOptions, InitOptions};
 use serde::Deserialize;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,9 +18,9 @@ struct StartUrl {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .init();
+    // The log of this crate, crawlee-rs and the SDK, at the level of `APIFY_LOG_LEVEL` (info by
+    // default), as the log of a JS Actor. `RUST_LOG` overrides it.
+    apify::log::init(apify::log::LogOptions { crates: vec![env!("CARGO_CRATE_NAME").into()], ..Default::default() })?;
 
     Actor::init(InitOptions::default()).await?;
     match run().await {

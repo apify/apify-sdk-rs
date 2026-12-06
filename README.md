@@ -28,6 +28,8 @@ use apify::{Actor, ExitOptions, InitOptions};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Logs at the level of `APIFY_LOG_LEVEL`, as a JS Actor does.
+    apify::log::init(apify::log::LogOptions { crates: vec![env!("CARGO_CRATE_NAME").into()], ..Default::default() })?;
     Actor::init(InitOptions::default()).await?;
     match run().await {
         Ok(()) => Actor::exit(ExitOptions::default()).await,

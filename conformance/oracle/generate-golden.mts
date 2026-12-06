@@ -25,6 +25,7 @@ const { ProxyConfiguration } = await source('proxy_configuration.js');
 const { parseInputValue } = await source('utils.js');
 const { getDefaultsFromInputSchema } = await source('input-schemas.js');
 const { purlToRegExp } = await import(pathToFileURL(join(root, 'node_modules', '@apify', 'pseudo_url', 'index.js')).href);
+const { ACTOR_ENV_VARS, APIFY_ENV_VARS } = await import(pathToFileURL(join(root, 'node_modules', '@apify', 'consts', 'index.js')).href);
 
 const goldenDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'golden');
 const write = (name: string, cases: unknown) => {
@@ -303,3 +304,10 @@ write(
     'to_fixed',
     toFixedCases.map(([x, digits]) => ({ x, digits, expected: Number(x.toFixed(digits)) })),
 );
+
+// ─── Environment variable names ─────────────────────────────────────────────
+
+write('env_vars', [
+    ...Object.entries(ACTOR_ENV_VARS).map(([name, value]) => ({ group: 'actor', name, value })),
+    ...Object.entries(APIFY_ENV_VARS).map(([name, value]) => ({ group: 'apify', name, value })),
+]);

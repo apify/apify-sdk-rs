@@ -623,6 +623,18 @@ impl Actor {
         new_client(&state().configuration, Some(token), RateLimitCounter::default())
     }
 
+    /// A builder of a client for the run's API, for other client options than the token
+    /// (`newClient(options)` in JS): authenticated with `APIFY_TOKEN` until another `token` is
+    /// set.
+    ///
+    /// ```no_run
+    /// # use apify::Actor;
+    /// let client = Actor::new_client_builder().max_retries(2).build();
+    /// ```
+    pub fn new_client_builder() -> apify_client::ApifyClientBuilder {
+        crate::client::new_client_builder(&state().configuration, RateLimitCounter::default())
+    }
+
     /// The services of the run, which crawlers use by default.
     pub fn services() -> &'static Services {
         &state().services
@@ -1145,9 +1157,21 @@ impl Actor {
         Ok(Self::get_value(key).await?.unwrap_or(default))
     }
 
-    /// Stores a value as JSON in the default key-value store.
+    /// Stores a value in the default key-value store as JS does: a string as text, anything else
+    /// as JSON. A value that serializes to `null` (`None`, `()`) deletes the record.
     pub async fn set_value<T: serde::Serialize + ?Sized>(key: &str, value: &T) -> crawlee::core::StorageResult<()> {
         state().services.open_key_value_store(&StorageIdentifier::Default).await?.set_value(key, value).await
+    }
+
+    /// Stores raw bytes in the default key-value store, of `content_type`
+    /// (`application/octet-stream` by default): `setValue` with the `contentType` option in JS.
+    pub async fn set_bytes(
+        key: &str,
+        value: impl Into<bytes::Bytes>,
+        content_type: Option<&str>,
+    ) -> crawlee::core::StorageResult<()> {
+        let store = state().services.open_key_value_store(&StorageIdentifier::Default).await?;
+        store.set_bytes(key, value.into(), content_type).await
     }
 
     /// The input of the run, as it was stored. Locally, the input may instead be an `INPUT` or

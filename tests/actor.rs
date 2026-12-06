@@ -246,6 +246,9 @@ async fn states_default_their_key_and_can_live_in_a_named_store() {
     };
     assert_eq!(read("default/APIFY_GLOBAL_STATE"), json!({ "n": 1 }));
     assert_eq!(read("states/APIFY_GLOBAL_STATE"), json!({ "m": 2 }));
+    // A value of a content type of its own (x09).
+    let page = dir.path().join("storage/key_value_stores/default/PAGE");
+    assert_eq!(std::fs::read_to_string(page).unwrap(), "<p>hi</p>");
 }
 
 /// A failure to read the input record is passed through, not reported as a missing input.
@@ -1674,6 +1677,7 @@ fn run_scenario(scenario: String) {
                 let named = crawlee::StorageIdentifier::name("states");
                 let elsewhere = Actor::use_state_in(None, &named, || json!({ "m": 0 })).await.unwrap();
                 elsewhere.lock()["m"] = json!(2);
+                Actor::set_bytes("PAGE", "<p>hi</p>", Some("text/html")).await.unwrap();
                 Actor::exit(apify::ExitOptions::default()).await;
             }
             "listen-before-init" => {

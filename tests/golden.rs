@@ -151,3 +151,15 @@ fn pseudo_urls() {
         }
     }
 }
+
+#[test]
+fn env_vars() {
+    let cases = golden("env_vars");
+    let ours: Vec<Value> = [("actor", apify::env_vars::actor::ALL), ("apify", apify::env_vars::apify::ALL)]
+        .into_iter()
+        .flat_map(|(group, all)| {
+            all.iter().map(move |(name, value)| serde_json::json!({ "group": group, "name": name, "value": value }))
+        })
+        .collect();
+    assert_eq!(ours, cases);
+}

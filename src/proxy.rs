@@ -16,25 +16,72 @@ const CHECK_ACCESS_MAX_ATTEMPTS: usize = 2;
 const SESSION_ID_LENGTH: usize = 12;
 
 /// Options of [`ProxyConfiguration`]. It is also the shape of the proxy field of Actor inputs
-/// (the `proxy` editor), so it can be deserialized from the input.
+/// (the `proxy` editor), so it can be deserialized from the input. As in JS, an unknown option
+/// fails to deserialize.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(try_from = "RawProxyConfigurationOptions")]
 pub struct ProxyConfigurationOptions {
     /// `false` (as the input editor sends for "no proxy") disables Apify Proxy.
     pub use_apify_proxy: Option<bool>,
-    /// The proxy password; `APIFY_PROXY_PASSWORD`, or the password of the account of
-    /// `APIFY_TOKEN`, when not set.
+    /// The proxy password; `APIFY_PROXY_PASSWORD` when not set, or the password of the account
+    /// of `APIFY_TOKEN` when neither is (or it is empty).
     pub password: Option<String>,
-    #[serde(alias = "apifyProxyGroups")]
     pub groups: Vec<String>,
-    #[serde(alias = "apifyProxyCountry")]
+    /// The groups as the input editor names them, used when [`groups`](Self::groups) is empty.
+    pub apify_proxy_groups: Vec<String>,
     pub country_code: Option<String>,
-    #[serde(alias = "apifyProxySubdivision")]
+    /// The country as the input editor names it, used when [`country_code`](Self::country_code)
+    /// is not set.
+    pub apify_proxy_country: Option<String>,
     pub subdivision_code: Option<String>,
-    /// Custom proxies instead of Apify Proxy.
-    pub proxy_urls: Vec<String>,
+    /// The subdivision as the input editor names it, used when
+    /// [`subdivision_code`](Self::subdivision_code) is not set.
+    pub apify_proxy_subdivision: Option<String>,
+    /// Custom proxies instead of Apify Proxy, rotated; a `None` entry is a direct connection. An
+    /// empty list is an error, as in JS.
+    pub proxy_urls: Option<Vec<Option<String>>>,
     /// Check that Apify Proxy can be used when the configuration is created. Default `true`.
     pub check_access: Option<bool>,
+}
+
+/// [`ProxyConfigurationOptions`] as deserialized, with the options JS rejects.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct RawProxyConfigurationOptions {
+    use_apify_proxy: Option<bool>,
+    password: Option<String>,
+    groups: Vec<String>,
+    apify_proxy_groups: Vec<String>,
+    country_code: Option<String>,
+    apify_proxy_country: Option<String>,
+    subdivision_code: Option<String>,
+    apify_proxy_subdivision: Option<String>,
+    proxy_urls: Option<Vec<Option<String>>>,
+    check_access: Option<bool>,
+    tiered_proxy_urls: Option<serde::de::IgnoredAny>,
+}
+
+impl TryFrom<RawProxyConfigurationOptions> for ProxyConfigurationOptions {
+    type Error = &'static str;
+
+    fn try_from(raw: RawProxyConfigurationOptions) -> Result<Self, Self::Error> {
+        if raw.tiered_proxy_urls.is_some() {
+            return Err("The `tieredProxyUrls` option has been removed in Crawlee v4. See the v4 upgrading guide for \
+                        the recommended migration to named sessions.");
+        }
+        Ok(ProxyConfigurationOptions {
+            use_apify_proxy: raw.use_apify_proxy,
+            password: raw.password,
+            groups: raw.groups,
+            apify_proxy_groups: raw.apify_proxy_groups,
+            country_code: raw.country_code,
+            apify_proxy_country: raw.apify_proxy_country,
+            subdivision_code: raw.subdivision_code,
+            apify_proxy_subdivision: raw.apify_proxy_subdivision,
+            proxy_urls: raw.proxy_urls,
+            check_access: raw.check_access,
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -56,7 +103,8 @@ pub enum ProxyConfigurationError {
          can fetch the proxy password from Apify API, when APIFY_PROXY_PASSWORD is not defined"
     )]
     MissingPassword,
-    #[error("fetching the proxy password failed: {0}")]
+    /// Fetching the proxy password of the account failed.
+    #[error(transparent)]
     User(#[from] apify_client::ApifyClientError),
     /// The proxy status check says the proxy cannot be used.
     #[error("{0}")]
@@ -110,16 +158,21 @@ impl ProxyConfiguration {
         client: &ApifyClient,
         options: ProxyConfigurationOptions,
     ) -> Result<Option<Arc<Self>>, ProxyConfigurationError> {
-        if options.use_apify_proxy == Some(false) && options.proxy_urls.is_empty() {
+        if options.use_apify_proxy == Some(false) && options.proxy_urls.is_none() {
             return Ok(None);
         }
-        let uses_apify = options.proxy_urls.is_empty();
+        let uses_apify = options.proxy_urls.is_none();
         let mut proxy = ProxyConfiguration::from_options(configuration, &options)?;
         if !uses_apify {
             return Ok(Some(Arc::new(proxy)));
         }
 
-        let mut password = options.password.clone().or_else(|| configuration.proxy_password.clone());
+        // As in JS: an empty password counts as none.
+        let mut password = options
+            .password
+            .clone()
+            .or_else(|| configuration.proxy_password.clone())
+            .filter(|password| !password.is_empty());
         if password.is_none() && configuration.token.is_some() {
             match client.me().get().await {
                 Ok(user) => {
@@ -157,43 +210,58 @@ impl ProxyConfiguration {
         configuration: &Configuration,
         options: &ProxyConfigurationOptions,
     ) -> Result<Self, ProxyConfigurationError> {
-        for group in &options.groups {
-            if !is_proxy_value(group) {
-                return Err(ProxyConfigurationError::InvalidValue { field: "group", value: group.clone() });
+        let invalid = |field, value: &String| ProxyConfigurationError::InvalidValue { field, value: value.clone() };
+        for (field, groups) in [("group", &options.groups), ("apifyProxyGroups", &options.apify_proxy_groups)] {
+            if let Some(group) = groups.iter().find(|group| !is_proxy_value(group)) {
+                return Err(invalid(field, group));
             }
         }
-        if let Some(country) = &options.country_code
-            && !(country.len() == 2 && country.chars().all(|c| c.is_ascii_uppercase()))
+        for (field, country) in
+            [("countryCode", &options.country_code), ("apifyProxyCountry", &options.apify_proxy_country)]
         {
-            return Err(ProxyConfigurationError::InvalidValue { field: "countryCode", value: country.clone() });
+            if let Some(country) = country
+                && !(country.len() == 2 && country.chars().all(|c| c.is_ascii_uppercase()))
+            {
+                return Err(invalid(field, country));
+            }
         }
-        if let Some(subdivision) = &options.subdivision_code
-            && !((1..=3).contains(&subdivision.len())
-                && subdivision.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
-        {
-            return Err(ProxyConfigurationError::InvalidValue { field: "subdivisionCode", value: subdivision.clone() });
+        for (field, subdivision) in [
+            ("subdivisionCode", &options.subdivision_code),
+            ("apifyProxySubdivision", &options.apify_proxy_subdivision),
+        ] {
+            if let Some(subdivision) = subdivision
+                && !((1..=3).contains(&subdivision.len())
+                    && subdivision.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+            {
+                return Err(invalid(field, subdivision));
+            }
         }
-        if options.subdivision_code.is_some() && options.country_code.is_none() {
+        // The input editor's names are used when the others are not set, as in JS.
+        let groups = if options.groups.is_empty() { &options.apify_proxy_groups } else { &options.groups };
+        let country_code = options.country_code.as_ref().or(options.apify_proxy_country.as_ref());
+        let subdivision_code = options.subdivision_code.as_ref().or(options.apify_proxy_subdivision.as_ref());
+        if subdivision_code.is_some() && country_code.is_none() {
             return Err(ProxyConfigurationError::SubdivisionWithoutCountry);
         }
-        let kind = if options.proxy_urls.is_empty() {
-            Kind::Apify {
-                groups: options.groups.clone(),
-                country_code: options.country_code.clone(),
-                subdivision_code: options.subdivision_code.clone(),
+        let kind = match &options.proxy_urls {
+            None => Kind::Apify {
+                groups: groups.clone(),
+                country_code: country_code.cloned(),
+                subdivision_code: subdivision_code.cloned(),
                 password: options.password.clone().unwrap_or_default(),
+            },
+            Some(proxy_urls) => {
+                if !groups.is_empty() || country_code.is_some() || subdivision_code.is_some() {
+                    return Err(ProxyConfigurationError::CustomAndApify);
+                }
+                if proxy_urls.iter().flatten().any(|url| url.contains("apify.com")) {
+                    tracing::warn!(
+                        "Some Apify proxy features may work incorrectly. Please consider setting up Apify properties \
+                         instead of `proxyUrls`."
+                    );
+                }
+                Kind::Custom(crawlee::ProxyConfiguration::new(proxy_urls.iter().map(Option::as_ref))?)
             }
-        } else {
-            if !options.groups.is_empty() || options.country_code.is_some() || options.subdivision_code.is_some() {
-                return Err(ProxyConfigurationError::CustomAndApify);
-            }
-            if options.proxy_urls.iter().any(|url| url.contains("apify.com")) {
-                tracing::warn!(
-                    "Some Apify proxy features may work incorrectly. Please consider setting up Apify properties \
-                     instead of `proxyUrls`."
-                );
-            }
-            Kind::Custom(crawlee::ProxyConfiguration::new(&options.proxy_urls)?)
         };
         Ok(ProxyConfiguration {
             kind,
@@ -399,6 +467,53 @@ mod tests {
         assert!(error(serde_json::json!({ "countryCode": "usa" })).contains("countryCode"));
         assert!(error(serde_json::json!({ "groups": ["a b"] })).contains("group"));
         assert!(error(serde_json::json!({ "groups": ["A"], "proxyUrls": ["http://p:1"] })).contains("Cannot combine"));
+    }
+
+    #[test]
+    fn the_editor_names_are_used_when_the_others_are_not_set() {
+        let configuration = Configuration::default();
+        let username = |value| ProxyConfiguration::from_options(&configuration, &options(value)).unwrap().username("x");
+        let both = serde_json::json!({
+            "groups": ["A"], "apifyProxyGroups": ["B"], "countryCode": "US", "apifyProxyCountry": "DE",
+        });
+        assert_eq!(username(both), "groups-A,session-x,country-US");
+        let editor = serde_json::json!({
+            "groups": [], "apifyProxyGroups": ["B"], "apifyProxyCountry": "DE", "apifyProxySubdivision": "BE",
+        });
+        assert_eq!(username(editor), "groups-B,session-x,country-DE_BE");
+    }
+
+    #[test]
+    fn unknown_options_are_rejected() {
+        let error = |value| serde_json::from_value::<ProxyConfigurationOptions>(value).unwrap_err().to_string();
+        assert!(error(serde_json::json!({ "proxyUrl": "http://p:1" })).contains("unknown field `proxyUrl`"));
+        let tiered = error(serde_json::json!({ "tieredProxyUrls": [["http://p:1"]] }));
+        assert!(tiered.contains("removed in Crawlee v4"), "{tiered}");
+    }
+
+    #[tokio::test]
+    async fn custom_proxies_as_js_takes_them() {
+        let configuration = Configuration::default();
+        let client = crate::new_client(&configuration, None, Default::default());
+        let empty = ProxyConfiguration::new(&configuration, &client, options(serde_json::json!({ "proxyUrls": [] })));
+        assert!(matches!(empty.await, Err(ProxyConfigurationError::Custom(_))), "an empty list is an error");
+        // Not using Apify Proxy, with an empty list: still an error, as the list is given.
+        let empty = options(serde_json::json!({ "useApifyProxy": false, "proxyUrls": [] }));
+        assert!(ProxyConfiguration::new(&configuration, &client, empty).await.is_err());
+
+        let direct = options(serde_json::json!({ "proxyUrls": ["http://a:1", null] }));
+        let direct = ProxyConfiguration::new(&configuration, &client, direct).await.unwrap().unwrap();
+        assert_eq!(direct.new_proxy_info(None).await.unwrap().unwrap().hostname, "a");
+        assert_eq!(direct.new_proxy_info(None).await.unwrap(), None, "null is a direct connection");
+    }
+
+    #[tokio::test]
+    async fn an_empty_password_counts_as_none() {
+        let configuration = Configuration { proxy_password: Some("from-env".to_owned()), ..Configuration::default() };
+        let client = crate::new_client(&configuration, None, Default::default());
+        let empty = options(serde_json::json!({ "password": "", "checkAccess": false }));
+        // Not the configured one (as in JS, the option is given), and no token to look one up.
+        assert!(ProxyConfiguration::new(&configuration, &client, empty).await.unwrap().is_none());
     }
 
     #[tokio::test]

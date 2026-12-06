@@ -1,0 +1,387 @@
+[
+  {
+    "group": "actor",
+    "name": "BUILD_ID",
+    "value": "ACTOR_BUILD_ID"
+  },
+  {
+    "group": "actor",
+    "name": "BUILD_NUMBER",
+    "value": "ACTOR_BUILD_NUMBER"
+  },
+  {
+    "group": "actor",
+    "name": "BUILD_TAGS",
+    "value": "ACTOR_BUILD_TAGS"
+  },
+  {
+    "group": "actor",
+    "name": "DEFAULT_DATASET_ID",
+    "value": "ACTOR_DEFAULT_DATASET_ID"
+  },
+  {
+    "group": "actor",
+    "name": "DEFAULT_KEY_VALUE_STORE_ID",
+    "value": "ACTOR_DEFAULT_KEY_VALUE_STORE_ID"
+  },
+  {
+    "group": "actor",
+    "name": "DEFAULT_REQUEST_QUEUE_ID",
+    "value": "ACTOR_DEFAULT_REQUEST_QUEUE_ID"
+  },
+  {
+    "group": "actor",
+    "name": "STORAGES_JSON",
+    "value": "ACTOR_STORAGES_JSON"
+  },
+  {
+    "group": "actor",
+    "name": "EVENTS_WEBSOCKET_URL",
+    "value": "ACTOR_EVENTS_WEBSOCKET_URL"
+  },
+  {
+    "group": "actor",
+    "name": "FULL_NAME",
+    "value": "ACTOR_FULL_NAME"
+  },
+  {
+    "group": "actor",
+    "name": "ID",
+    "value": "ACTOR_ID"
+  },
+  {
+    "group": "actor",
+    "name": "INPUT_KEY",
+    "value": "ACTOR_INPUT_KEY"
+  },
+  {
+    "group": "actor",
+    "name": "MAX_PAID_DATASET_ITEMS",
+    "value": "ACTOR_MAX_PAID_DATASET_ITEMS"
+  },
+  {
+    "group": "actor",
+    "name": "MAX_TOTAL_CHARGE_USD",
+    "value": "ACTOR_MAX_TOTAL_CHARGE_USD"
+  },
+  {
+    "group": "actor",
+    "name": "MCP_CONNECTOR_BASE_URL",
+    "value": "ACTOR_MCP_CONNECTOR_BASE_URL"
+  },
+  {
+    "group": "actor",
+    "name": "MEMORY_MBYTES",
+    "value": "ACTOR_MEMORY_MBYTES"
+  },
+  {
+    "group": "actor",
+    "name": "RESTART_ON_ERROR",
+    "value": "ACTOR_RESTART_ON_ERROR"
+  },
+  {
+    "group": "actor",
+    "name": "PERMISSION_LEVEL",
+    "value": "ACTOR_PERMISSION_LEVEL"
+  },
+  {
+    "group": "actor",
+    "name": "RUN_ID",
+    "value": "ACTOR_RUN_ID"
+  },
+  {
+    "group": "actor",
+    "name": "STANDBY_PORT",
+    "value": "ACTOR_STANDBY_PORT"
+  },
+  {
+    "group": "actor",
+    "name": "STANDBY_URL",
+    "value": "ACTOR_STANDBY_URL"
+  },
+  {
+    "group": "actor",
+    "name": "STARTED_AT",
+    "value": "ACTOR_STARTED_AT"
+  },
+  {
+    "group": "actor",
+    "name": "TASK_ID",
+    "value": "ACTOR_TASK_ID"
+  },
+  {
+    "group": "actor",
+    "name": "TIMEOUT_AT",
+    "value": "ACTOR_TIMEOUT_AT"
+  },
+  {
+    "group": "actor",
+    "name": "WEB_SERVER_PORT",
+    "value": "ACTOR_WEB_SERVER_PORT"
+  },
+  {
+    "group": "actor",
+    "name": "WEB_SERVER_URL",
+    "value": "ACTOR_WEB_SERVER_URL"
+  },
+  {
+    "group": "apify",
+    "name": "ACTOR_PRICING_INFO",
+    "value": "APIFY_ACTOR_PRICING_INFO"
+  },
+  {
+    "group": "apify",
+    "name": "API_BASE_URL",
+    "value": "APIFY_API_BASE_URL"
+  },
+  {
+    "group": "apify",
+    "name": "API_PUBLIC_BASE_URL",
+    "value": "APIFY_API_PUBLIC_BASE_URL"
+  },
+  {
+    "group": "apify",
+    "name": "CHARGED_ACTOR_EVENT_COUNTS",
+    "value": "APIFY_CHARGED_ACTOR_EVENT_COUNTS"
+  },
+  {
+    "group": "apify",
+    "name": "CHROME_EXECUTABLE_PATH",
+    "value": "APIFY_CHROME_EXECUTABLE_PATH"
+  },
+  {
+    "group": "apify",
+    "name": "DEDICATED_CPUS",
+    "value": "APIFY_DEDICATED_CPUS"
+  },
+  {
+    "group": "apify",
+    "name": "DISABLE_OUTDATED_WARNING",
+    "value": "APIFY_DISABLE_OUTDATED_WARNING"
+  },
+  {
+    "group": "apify",
+    "name": "FACT",
+    "value": "APIFY_FACT"
+  },
+  {
+    "group": "apify",
+    "name": "HEADLESS",
+    "value": "APIFY_HEADLESS"
+  },
+  {
+    "group": "apify",
+    "name": "INPUT_SECRETS_PRIVATE_KEY_FILE",
+    "value": "APIFY_INPUT_SECRETS_PRIVATE_KEY_FILE"
+  },
+  {
+    "group": "apify",
+    "name": "INPUT_SECRETS_PRIVATE_KEY_PASSPHRASE",
+    "value": "APIFY_INPUT_SECRETS_PRIVATE_KEY_PASSPHRASE"
+  },
+  {
+    "group": "apify",
+    "name": "IS_AT_HOME",
+    "value": "APIFY_IS_AT_HOME"
+  },
+  {
+    "group": "apify",
+    "name": "LOCAL_STORAGE_DIR",
+    "value": "APIFY_LOCAL_STORAGE_DIR"
+  },
+  {
+    "group": "apify",
+    "name": "LOG_FORMAT",
+    "value": "APIFY_LOG_FORMAT"
+  },
+  {
+    "group": "apify",
+    "name": "LOG_LEVEL",
+    "value": "APIFY_LOG_LEVEL"
+  },
+  {
+    "group": "apify",
+    "name": "METAMORPH_AFTER_SLEEP_MILLIS",
+    "value": "APIFY_METAMORPH_AFTER_SLEEP_MILLIS"
+  },
+  {
+    "group": "apify",
+    "name": "META_ORIGIN",
+    "value": "APIFY_META_ORIGIN"
+  },
+  {
+    "group": "apify",
+    "name": "PERSIST_STATE_INTERVAL_MILLIS",
+    "value": "APIFY_PERSIST_STATE_INTERVAL_MILLIS"
+  },
+  {
+    "group": "apify",
+    "name": "PROXY_HOSTNAME",
+    "value": "APIFY_PROXY_HOSTNAME"
+  },
+  {
+    "group": "apify",
+    "name": "PROXY_PASSWORD",
+    "value": "APIFY_PROXY_PASSWORD"
+  },
+  {
+    "group": "apify",
+    "name": "PROXY_PORT",
+    "value": "APIFY_PROXY_PORT"
+  },
+  {
+    "group": "apify",
+    "name": "PROXY_STATUS_URL",
+    "value": "APIFY_PROXY_STATUS_URL"
+  },
+  {
+    "group": "apify",
+    "name": "PURGE_ON_START",
+    "value": "APIFY_PURGE_ON_START"
+  },
+  {
+    "group": "apify",
+    "name": "SDK_LATEST_VERSION",
+    "value": "APIFY_SDK_LATEST_VERSION"
+  },
+  {
+    "group": "apify",
+    "name": "SYSTEM_INFO_INTERVAL_MILLIS",
+    "value": "APIFY_SYSTEM_INFO_INTERVAL_MILLIS"
+  },
+  {
+    "group": "apify",
+    "name": "TOKEN",
+    "value": "APIFY_TOKEN"
+  },
+  {
+    "group": "apify",
+    "name": "USER_ID",
+    "value": "APIFY_USER_ID"
+  },
+  {
+    "group": "apify",
+    "name": "USER_IS_ACTOR_OWNER",
+    "value": "APIFY_USER_IS_ACTOR_OWNER"
+  },
+  {
+    "group": "apify",
+    "name": "USER_IS_ANONYMOUS",
+    "value": "APIFY_USER_IS_ANONYMOUS"
+  },
+  {
+    "group": "apify",
+    "name": "USER_IS_PAYING",
+    "value": "APIFY_USER_IS_PAYING"
+  },
+  {
+    "group": "apify",
+    "name": "USER_PRICING_TIER",
+    "value": "APIFY_USER_PRICING_TIER"
+  },
+  {
+    "group": "apify",
+    "name": "WORKFLOW_KEY",
+    "value": "APIFY_WORKFLOW_KEY"
+  },
+  {
+    "group": "apify",
+    "name": "XVFB",
+    "value": "APIFY_XVFB"
+  },
+  {
+    "group": "apify",
+    "name": "ACTOR_BUILD_ID",
+    "value": "APIFY_ACTOR_BUILD_ID"
+  },
+  {
+    "group": "apify",
+    "name": "ACTOR_BUILD_NUMBER",
+    "value": "APIFY_ACTOR_BUILD_NUMBER"
+  },
+  {
+    "group": "apify",
+    "name": "ACTOR_EVENTS_WS_URL",
+    "value": "APIFY_ACTOR_EVENTS_WS_URL"
+  },
+  {
+    "group": "apify",
+    "name": "ACTOR_ID",
+    "value": "APIFY_ACTOR_ID"
+  },
+  {
+    "group": "apify",
+    "name": "ACTOR_MAX_PAID_DATASET_ITEMS",
+    "value": "ACTOR_MAX_PAID_DATASET_ITEMS"
+  },
+  {
+    "group": "apify",
+    "name": "ACTOR_RUN_ID",
+    "value": "APIFY_ACTOR_RUN_ID"
+  },
+  {
+    "group": "apify",
+    "name": "ACTOR_TASK_ID",
+    "value": "APIFY_ACTOR_TASK_ID"
+  },
+  {
+    "group": "apify",
+    "name": "CONTAINER_PORT",
+    "value": "APIFY_CONTAINER_PORT"
+  },
+  {
+    "group": "apify",
+    "name": "CONTAINER_URL",
+    "value": "APIFY_CONTAINER_URL"
+  },
+  {
+    "group": "apify",
+    "name": "DEFAULT_DATASET_ID",
+    "value": "APIFY_DEFAULT_DATASET_ID"
+  },
+  {
+    "group": "apify",
+    "name": "DEFAULT_KEY_VALUE_STORE_ID",
+    "value": "APIFY_DEFAULT_KEY_VALUE_STORE_ID"
+  },
+  {
+    "group": "apify",
+    "name": "DEFAULT_REQUEST_QUEUE_ID",
+    "value": "APIFY_DEFAULT_REQUEST_QUEUE_ID"
+  },
+  {
+    "group": "apify",
+    "name": "INPUT_KEY",
+    "value": "APIFY_INPUT_KEY"
+  },
+  {
+    "group": "apify",
+    "name": "MEMORY_MBYTES",
+    "value": "APIFY_MEMORY_MBYTES"
+  },
+  {
+    "group": "apify",
+    "name": "STARTED_AT",
+    "value": "APIFY_STARTED_AT"
+  },
+  {
+    "group": "apify",
+    "name": "TIMEOUT_AT",
+    "value": "APIFY_TIMEOUT_AT"
+  },
+  {
+    "group": "apify",
+    "name": "ACT_ID",
+    "value": "APIFY_ACT_ID"
+  },
+  {
+    "group": "apify",
+    "name": "ACT_RUN_ID",
+    "value": "APIFY_ACT_RUN_ID"
+  },
+  {
+    "group": "apify",
+    "name": "MCP_PROXY_URL",
+    "value": "APIFY_MCP_PROXY_URL"
+  }
+]

@@ -38,6 +38,29 @@ impl ActorInputError {
     }
 }
 
+/// Why [`Actor::get_input`](crate::Actor::get_input) failed: an input problem, or, passed through
+/// as is (as JS does), a failure to read the storage or a file.
+///
+/// ```no_run
+/// # use apify::{Actor, ActorInputErrorCode, GetInputError};
+/// # async fn run() -> Result<(), GetInputError> {
+/// let input: serde_json::Value = match Actor::get_input().await {
+///     Err(GetInputError::Input(err)) if err.code == ActorInputErrorCode::NotFound => serde_json::json!({}),
+///     input => input?,
+/// };
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, thiserror::Error)]
+pub enum GetInputError {
+    #[error(transparent)]
+    Input(#[from] ActorInputError),
+    #[error(transparent)]
+    Storage(#[from] crawlee::core::StorageError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
 /// The input as it was stored.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
@@ -57,25 +80,60 @@ impl Input {
     }
 }
 
-/// Parses a stored value by its content type, like `parseInputValue` of the JS SDK: JSON is
-/// parsed, `text/*` is text, and binary values are parsed as JSON when they are JSON.
+/// Parses a stored value by its content type, like `parseInputValue` of the JS SDK: as
+/// `KeyValueStore.getValue` would (`parseValue` of Crawlee), except that
+/// `application/octet-stream`, the type of a local input file without an extension, is tried as
+/// JSON first, and stays bytes when it is not JSON.
 pub(crate) fn parse_input(value: Bytes, content_type: Option<&str>, source: &str) -> Result<Input, ActorInputError> {
-    let media_type =
-        content_type.and_then(|ct| ct.split(';').next()).map(|mt| mt.trim().to_ascii_lowercase()).unwrap_or_default();
-    let parse_failed = |err: serde_json::Error| {
+    let media_type = content_type.and_then(|ct| ct.split(';').next()).map(|mt| mt.trim().to_ascii_lowercase());
+    if media_type.as_deref() == Some(BINARY_CONTENT_TYPE) {
+        return Ok(parse_json(&String::from_utf8_lossy(&value)).map(Input::Json).unwrap_or(Input::Binary(value)));
+    }
+    parse_value(value, content_type, source)
+}
+
+/// `parseValue` of Crawlee: JSON (or JSON5) for `application/json`, text for `text/*` and
+/// `application/*xml`, decoded with the charset of the content type, and the bytes otherwise:
+/// without a content type, with an invalid one, or with a charset Node does not know.
+fn parse_value(value: Bytes, content_type: Option<&str>, source: &str) -> Result<Input, ActorInputError> {
+    let Some(content_type) = content_type else { return Ok(Input::Binary(value)) };
+    let mut parts = content_type.split(';');
+    let essence = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    let is_token = |text: &str| {
+        !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+.^_`|~-".contains(&b))
+    };
+    let valid = essence.split_once('/').is_some_and(|(kind, subtype)| is_token(kind) && is_token(subtype));
+    let is_json = essence == "application/json";
+    let is_text = essence.starts_with("text/") || (essence.starts_with("application/") && essence.ends_with("xml"));
+    if !valid || !(is_json || is_text) {
+        return Ok(Input::Binary(value));
+    }
+    let charset = parts.find_map(|param| {
+        let (name, value) = param.split_once('=')?;
+        name.trim().eq_ignore_ascii_case("charset").then(|| value.trim().trim_matches('"').to_owned())
+    });
+    let Some(text) =
+        crawlee::core::storage::key_value_store::buffer_to_string(&value, charset.as_deref().unwrap_or("utf8"))
+    else {
+        return Ok(Input::Binary(value));
+    };
+    if !is_json {
+        return Ok(Input::Text(text));
+    }
+    parse_json(&text).map(Input::Json).map_err(|err| {
         ActorInputError::new(ActorInputErrorCode::ParseFailed, format!("The input in {source} is not valid JSON."))
             .caused_by(err)
-    };
-    if media_type == BINARY_CONTENT_TYPE {
-        return Ok(serde_json::from_slice(&value).map(Input::Json).unwrap_or(Input::Binary(value)));
-    }
-    if media_type == "application/json" || media_type.ends_with("+json") {
-        return serde_json::from_slice(&value).map(Input::Json).map_err(parse_failed);
-    }
-    if media_type.starts_with("text/") {
-        return Ok(Input::Text(String::from_utf8_lossy(&value).into_owned()));
-    }
-    Ok(Input::Binary(value))
+    })
+}
+
+/// `JSON.parse`, then JSON5 for hand-written files (comments, trailing commas, a BOM), as Crawlee
+/// parses JSON records. Text that is neither fails with the JSON error.
+fn parse_json(text: &str) -> Result<Value, serde_json::Error> {
+    crawlee::utils::js::from_json(text).or_else(|err| {
+        let mut value: Value = json5::from_str(text).map_err(|_| err)?;
+        crawlee::utils::js::order_keys(&mut value);
+        Ok(value)
+    })
 }
 
 /// The input file in `directory` (described as `label` in messages): `<key>` or `<key>.json`, not both.
@@ -83,7 +141,7 @@ pub(crate) async fn read_input_file(
     directory: &Path,
     label: &str,
     input_key: &str,
-) -> Result<Option<Input>, ActorInputError> {
+) -> Result<Option<Input>, GetInputError> {
     let candidates = [(input_key.to_owned(), BINARY_CONTENT_TYPE), (format!("{input_key}.json"), JSON_CONTENT_TYPE)];
     let mut found = Vec::new();
     for (filename, content_type) in candidates {
@@ -97,13 +155,13 @@ pub(crate) async fn read_input_file(
         return Err(ActorInputError::new(
             ActorInputErrorCode::MultipleFiles,
             format!("Found multiple input files in the {label}: {}. Keep only one of them.", names.join(", ")),
-        ));
+        )
+        .into());
     }
     let Some((filename, content_type, path)) = found.pop() else { return Ok(None) };
-    let value = tokio::fs::read(&path).await.map_err(|err| {
-        ActorInputError::new(ActorInputErrorCode::NotFound, format!("Failed to read {}", path.display())).caused_by(err)
-    })?;
-    parse_input(Bytes::from(value), Some(content_type), &format!("the \"{filename}\" file in the {label}")).map(Some)
+    let value = tokio::fs::read(&path).await?;
+    let source = format!("the \"{filename}\" file in the {label}");
+    Ok(Some(parse_input(Bytes::from(value), Some(content_type), &source)?))
 }
 
 /// Where the input schema is looked for when `.actor/actor.json` does not say.
@@ -210,7 +268,9 @@ mod tests {
         );
 
         std::fs::write(dir.path().join("INPUT"), "x").unwrap();
-        let err = read_input_file(dir.path(), "working directory", "INPUT").await.unwrap_err();
+        let Err(GetInputError::Input(err)) = read_input_file(dir.path(), "working directory", "INPUT").await else {
+            panic!("an input error")
+        };
         assert_eq!(err.code, ActorInputErrorCode::MultipleFiles);
         assert_eq!(
             err.to_string(),

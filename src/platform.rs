@@ -9,6 +9,7 @@ use apify_client::{
     ActorStartOptions, ApifyClient, ApifyClientError, ApifyClientResult, RunResurrectOptions, TaskStartOptions,
 };
 use chrono::Utc;
+use crawlee::StorageIdentifier;
 use crawlee::core::{AutoSavedValue, StorageResult};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -95,6 +96,9 @@ pub struct AbortOptions {
 pub struct MetamorphOptions {
     /// The build of the target Actor.
     pub build: Option<String>,
+    /// The content type of the input: `application/json` by default for
+    /// [`Actor::metamorph`], `application/octet-stream` for [`Actor::metamorph_raw`].
+    pub content_type: Option<String>,
     /// How long to wait for the platform to stop the container; default
     /// [`Configuration::metamorph_after_sleep`](crate::Configuration::metamorph_after_sleep).
     pub after_sleep: Option<Duration>,
@@ -296,11 +300,33 @@ impl Actor {
         client.run(run_id).abort(options.gracefully).await
     }
 
-    /// Replaces this run's Actor with `target_actor_id`, keeping the run (and its storages). On
-    /// the platform the process is then stopped; this waits for it. Does nothing off the platform.
+    /// Replaces this run's Actor with `target_actor_id`, keeping the run (and its storages). The
+    /// input is sent as JSON. On the platform the process is then stopped; this waits for it.
+    /// Does nothing off the platform.
     pub async fn metamorph<T: Serialize>(
         target_actor_id: &str,
         input: Option<&T>,
+        options: MetamorphOptions,
+    ) -> ApifyClientResult<()> {
+        let input = input.map(serde_json::to_vec).transpose()?;
+        Self::metamorph_with(target_actor_id, input, "application/json; charset=utf-8", options).await
+    }
+
+    /// [`metamorph`](Self::metamorph) with an input sent as it is, of
+    /// [`MetamorphOptions::content_type`] (a `Buffer` input in JS).
+    pub async fn metamorph_raw(
+        target_actor_id: &str,
+        input: &[u8],
+        options: MetamorphOptions,
+    ) -> ApifyClientResult<()> {
+        Self::metamorph_with(target_actor_id, Some(input.to_vec()), "application/octet-stream", options).await
+    }
+
+    /// Metamorphs with `input` of [`MetamorphOptions::content_type`], or else `default_content_type`.
+    async fn metamorph_with(
+        target_actor_id: &str,
+        input: Option<Vec<u8>>,
+        default_content_type: &str,
         options: MetamorphOptions,
     ) -> ApifyClientResult<()> {
         if !Self::is_at_home() {
@@ -310,8 +336,13 @@ impl Actor {
         let run_id = Self::run_id()?;
         // The target Actor would not know about a child run whose start is not recorded yet.
         Self::child_run_tracker().wait_for_starts_in_flight().await;
-        let metamorph = apify_client::RunMetamorphOptions { build: options.build, ..Default::default() };
-        Self::client().run(run_id).metamorph(target_actor_id, input, metamorph).await?;
+        let content_type = options.content_type.unwrap_or_else(|| default_content_type.to_owned());
+        let metamorph = apify_client::RunMetamorphOptions { build: options.build, content_type: Some(content_type) };
+        let run = Self::client().run(run_id);
+        match input {
+            Some(input) => run.metamorph_raw(target_actor_id, &input, metamorph).await?,
+            None => run.metamorph(target_actor_id, None::<&()>, metamorph).await?,
+        };
         tokio::time::sleep(options.after_sleep.unwrap_or(Self::configuration().metamorph_after_sleep)).await;
         Ok(())
     }
@@ -335,7 +366,7 @@ impl Actor {
 
     /// A state saved in the default key-value store on every `PersistState` event and restored
     /// when the run restarts (after a migration, for example). `key` defaults to
-    /// `APIFY_GLOBAL_STATE`. Calls with the same key share the state.
+    /// `APIFY_GLOBAL_STATE`, also when empty. Calls with the same key share the state.
     pub async fn use_state<T>(
         key: Option<&str>,
         default: impl Fn() -> T + Send + Sync + 'static,
@@ -343,7 +374,20 @@ impl Actor {
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {
-        Self::services().auto_saved_value(key.unwrap_or(DEFAULT_STATE_KEY), default).await
+        Self::use_state_in(key, &StorageIdentifier::Default, default).await
+    }
+
+    /// [`use_state`](Self::use_state) in another key-value store (`keyValueStoreName` in JS).
+    pub async fn use_state_in<T>(
+        key: Option<&str>,
+        store: &StorageIdentifier,
+        default: impl Fn() -> T + Send + Sync + 'static,
+    ) -> StorageResult<Arc<AutoSavedValue<T>>>
+    where
+        T: Serialize + DeserializeOwned + Send + Sync + 'static,
+    {
+        let key = key.filter(|key| !key.is_empty()).unwrap_or(DEFAULT_STATE_KEY);
+        Self::open_key_value_store(store, Default::default()).await?.get_auto_saved_value(key, default).await
     }
 
     fn run_id() -> ApifyClientResult<String> {

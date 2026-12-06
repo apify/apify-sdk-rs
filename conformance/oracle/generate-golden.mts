@@ -25,6 +25,7 @@ const { ProxyConfiguration } = await source('proxy_configuration.js');
 const { parseInputValue } = await source('utils.js');
 const { getDefaultsFromInputSchema } = await source('input-schemas.js');
 const { purlToRegExp } = await import(pathToFileURL(join(root, 'node_modules', '@apify', 'pseudo_url', 'index.js')).href);
+const { ACTOR_ENV_VARS, APIFY_ENV_VARS } = await import(pathToFileURL(join(root, 'node_modules', '@apify', 'consts', 'index.js')).href);
 
 const goldenDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'golden');
 const write = (name: string, cases: unknown) => {
@@ -261,6 +262,15 @@ const inputCases: [string, string | null][] = [
     ['not json', 'application/octet-stream'],
     ['hello', 'text/plain'],
     ['[1,2]', 'APPLICATION/JSON'],
+    // JSON5, as a hand-written local INPUT.json may be.
+    ['{ a: 1, /* note */ b: [2,], }', 'application/json'],
+    ['// note\n{ "a": 1 }', 'application/octet-stream'],
+    ['{"a":1}', 'application/ld+json'],
+    ['<a>1</a>', 'application/xml'],
+    ['caf\u00e9', 'text/plain; charset=latin1'],
+    ['hello', 'text/plain; charset=koi8-r'],
+    ['{"a":1}', null],
+    ['{"a":1}', 'not a type'],
 ];
 write(
     'input_values',
@@ -294,3 +304,10 @@ write(
     'to_fixed',
     toFixedCases.map(([x, digits]) => ({ x, digits, expected: Number(x.toFixed(digits)) })),
 );
+
+// ─── Environment variable names ─────────────────────────────────────────────
+
+write('env_vars', [
+    ...Object.entries(ACTOR_ENV_VARS).map(([name, value]) => ({ group: 'actor', name, value })),
+    ...Object.entries(APIFY_ENV_VARS).map(([name, value]) => ({ group: 'apify', name, value })),
+]);

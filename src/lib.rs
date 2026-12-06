@@ -10,6 +10,7 @@ pub mod client;
 pub mod configuration;
 #[cfg(feature = "cpu-profile")]
 pub mod cpu_profile;
+pub mod env_vars;
 pub mod events;
 pub mod google_sheets;
 pub mod input;
@@ -33,9 +34,9 @@ pub use crate::actor::{
     exit_codes,
 };
 pub use crate::child_runs::ChildRunClient;
-pub use crate::client::{RateLimitCounter, new_client};
+pub use crate::client::{RateLimitCounter, new_client, new_client_builder};
 pub use crate::configuration::Configuration;
-pub use crate::input::{ActorInputError, ActorInputErrorCode, Input};
+pub use crate::input::{ActorInputError, ActorInputErrorCode, GetInputError, Input};
 pub use crate::platform::{
     AbortOptions, CallOptions, MetamorphOptions, ResurrectOptions, RunLog, RunTimeout, WebhookOptions,
 };
@@ -44,6 +45,9 @@ pub use crate::push::{InvalidItem, OnInvalidItems, PushError, PushOptions, PushR
 pub use crate::push_buffer::BufferedPush;
 pub use crate::storage::{ApifyStorageBackend, RequestQueueAccess, SmartStorageBackend};
 
+/// The API client crate this SDK is built on, for the types of its options and results
+/// (`ActorStartOptions`, `ActorRun`, `Webhook`, ...), so that they need no dependency of their own.
+pub use apify_client;
 pub use apify_client::{ApiError, ApifyClient, ApifyClientError, ApifyClientResult};
 
 /// The crawlee-rs version this SDK is built on. Use it through this re-export, so that the

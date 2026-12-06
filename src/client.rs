@@ -9,7 +9,7 @@ use std::time::Instant;
 use crate::lru::LazyLru;
 use apify_client::http_client::{HttpBackend, HttpMethod, HttpRequest, HttpResponse};
 use apify_client::timeouts::NO_TIMEOUT;
-use apify_client::{ApifyClient, ApifyClientError, ApifyClientResult, ZstdHttpCompressor};
+use apify_client::{ApifyClient, ApifyClientBuilder, ApifyClientError, ApifyClientResult, ZstdHttpCompressor};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -284,6 +284,19 @@ pub(crate) fn build_client(
     rate_limits: RateLimitCounter,
     max_retries: Option<u32>,
 ) -> ApifyClient {
+    let mut builder = new_client_builder(configuration, rate_limits);
+    if let Some(token) = token {
+        builder = builder.token(token);
+    }
+    if let Some(max_retries) = max_retries {
+        builder = builder.max_retries(max_retries);
+    }
+    builder.build()
+}
+
+/// The builder of [`new_client`], for other client options (`newClient(options)` in JS):
+/// authenticated with [`Configuration::token`], until another `token` is set.
+pub fn new_client_builder(configuration: &Configuration, rate_limits: RateLimitCounter) -> ApifyClientBuilder {
     let started = Instant::now();
     let backend = Arc::new(ReqwestBackend::new(rate_limits));
     tracing::debug!("Created an API client for {} in {} ms", configuration.api_base_url, started.elapsed().as_millis());
@@ -292,17 +305,14 @@ pub(crate) fn build_client(
         .public_base_url(configuration.api_public_base_url.as_str())
         .user_agent_suffix(user_agent_suffix())
         .http_backend(backend);
-    if let Some(token) = token.or(configuration.token.as_deref()) {
+    if let Some(token) = configuration.token.as_deref() {
         builder = builder.token(token);
-    }
-    if let Some(max_retries) = max_retries {
-        builder = builder.max_retries(max_retries);
     }
     match ZstdHttpCompressor::new(configuration.api_zstd_level) {
         Ok(compressor) => builder = builder.http_compressor(Arc::new(compressor)),
         Err(err) => tracing::warn!("Keeping the API client's own compression for its requests: {err}"),
     }
-    builder.build()
+    builder
 }
 
 #[cfg(test)]

@@ -545,10 +545,52 @@ async fn rate_limited_calls_are_retried_and_counted_by_attempt() {
     dataset.push_data(&json!({ "a": 1 })).await.unwrap();
     assert_eq!(api.dataset_items(DEFAULT_DATASET).len(), 1);
     assert_eq!(backend.rate_limits().by_attempt(), [1, 1]);
-    // As in the JS SDK, whose `ApifyStorageBackend` has no `stats`: the storage load signal of
-    // autoscaling sees no rate limits.
+    // The storage load signal of autoscaling sees them (`stats` of the JS backend).
     use crawlee::core::StorageBackend as _;
-    assert!(backend.rate_limit_errors().is_empty());
+    assert_eq!(backend.rate_limit_errors(), [1, 1]);
+}
+
+#[tokio::test]
+async fn failing_calls_are_retried_three_times() {
+    let api = FakeApi::start().await;
+    let services = services(&api);
+    let dataset = services.open_dataset(&StorageIdentifier::Default).await.unwrap();
+    let push = format!("POST /v2/datasets/{DEFAULT_DATASET}/items");
+
+    api.fail_next(&push, 3, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    dataset.push_data(&json!({ "a": 1 })).await.unwrap();
+    assert_eq!(api.count_calls(&push), 4);
+
+    api.fail_next(&push, 4, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(dataset.push_data(&json!({ "a": 2 })).await.is_err());
+    assert_eq!(api.dataset_items(DEFAULT_DATASET).len(), 1);
+}
+
+#[tokio::test]
+async fn requests_the_client_leaves_unprocessed_fail_the_add() {
+    let api = FakeApi::start().await;
+    let queue = services(&api).open_request_queue(&StorageIdentifier::Default).await.unwrap();
+
+    api.fail_next(
+        &format!("POST /v2/request-queues/{DEFAULT_QUEUE}/requests/batch"),
+        100,
+        axum::http::StatusCode::BAD_REQUEST,
+    );
+    let error = queue.add_requests(vec!["https://a.test/1".into()], false).await.unwrap_err();
+    assert!(error.to_string().contains("https://a.test/1"), "{error}");
+}
+
+#[tokio::test]
+async fn a_shared_request_that_fails_to_load_goes_back_to_the_head() {
+    let api = FakeApi::start().await;
+    api.add_request(DEFAULT_QUEUE, "https://a.test/1");
+    let queue = shared_services(&api, "run-a").open_request_queue(&StorageIdentifier::Default).await.unwrap();
+
+    api.fail_next(&format!("GET /v2/request-queues/{DEFAULT_QUEUE}/requests/"), 1, axum::http::StatusCode::BAD_REQUEST);
+    assert!(queue.fetch_next_request().await.is_err());
+    assert_eq!(api.count_calls(&format!("GET /v2/request-queues/{DEFAULT_QUEUE}/requests/")), 1);
+    let request = queue.fetch_next_request().await.unwrap().unwrap();
+    assert_eq!(request.url, "https://a.test/1");
 }
 
 #[tokio::test]

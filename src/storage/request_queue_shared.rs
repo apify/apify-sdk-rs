@@ -17,7 +17,8 @@ use crawlee::core::storage::backend::{
 use parking_lot::Mutex;
 
 use super::request_queue::{
-    PURGE_UNSUPPORTED, get_request_by_id, newly_added, queue_metadata, send_batch, update_request,
+    HandBack, PURGE_UNSUPPORTED, finish_batch_add, get_request_by_id, newly_added, queue_metadata, send_batch,
+    update_request,
 };
 use super::unsupported;
 use super::{DropHook, backend_error};
@@ -168,7 +169,7 @@ impl RequestQueueBackend for ApifySharedRequestQueue {
         }
         result.processed_requests.extend(already_present);
         self.state.lock().estimated_total += newly_added(&result);
-        Ok(result)
+        finish_batch_add(result)
     }
 
     /// Always read from the platform: other clients may change requests at any time.
@@ -183,8 +184,16 @@ impl RequestQueueBackend for ApifySharedRequestQueue {
             head.ids.pop_front()
         };
         let Some(id) = id else { return Ok(None) };
-        // Head items are partial (no user data, payload or headers).
-        let Some(request) = get_request_by_id(&self.client, &id).await? else {
+        // Head items are partial (no user data, payload or headers). A fetch that does not finish
+        // hands the request back: this client still holds its lock, so nobody else would get it
+        // before the lock expires.
+        let guard = HandBack(Some(|| match self.head.try_lock() {
+            Ok(mut head) => head.ids.push_front(id.clone()),
+            Err(_) => tracing::debug!("Could not hand back request {id} to the head; its lock expires instead"),
+        }));
+        let request = get_request_by_id(&self.client, &id).await?;
+        guard.disarm();
+        let Some(request) = request else {
             // The head can list a request the main table does not serve yet; it comes back later.
             tracing::debug!("Request fetched from the queue head was not found (id: {id}), will be retried later");
             return Ok(None);

@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::client::{RateLimitCounter, new_client};
+use crate::client::{RateLimitCounter, build_client};
 use crate::configuration::Configuration;
 
 pub use self::request_queue::RequestQueueAccess;
@@ -114,6 +114,10 @@ impl DropHook {
     }
 }
 
+/// Retries of a failed API call of the storage client (the default `storageClientOptions.maxRetries`
+/// in JS).
+const STORAGE_MAX_RETRIES: u32 = 3;
+
 /// Storages on the Apify platform.
 ///
 /// Storages are resolved as in the JS SDK:
@@ -172,7 +176,8 @@ impl ApifyStorageBackend {
     /// Storages accessed with `token` instead of [`Configuration::token`].
     pub fn with_token(configuration: Arc<Configuration>, token: Option<String>) -> Self {
         let rate_limits = RateLimitCounter::default();
-        let client = new_client(&configuration, token.as_deref(), rate_limits.clone());
+        // Crawlers leave retries of failed API calls to the storage backend (JS #906).
+        let client = build_client(&configuration, token.as_deref(), rate_limits.clone(), Some(STORAGE_MAX_RETRIES));
         // `publicBaseUrl` of the JS client: without the trailing slash, plus `/v2`.
         let public_base_url = format!("{}/v2", configuration.api_public_base_url.trim_end_matches('/'));
         // The platform issues a new run token on migration, reboot and resurrection, so the run's
@@ -349,9 +354,8 @@ impl ApifyStorageBackend {
         &self.client
     }
 
-    /// The rate-limited calls of [`client`](Self::client) (`client.stats.rateLimitErrors` in JS).
-    /// Not reported to autoscaling as [`StorageBackend::rate_limit_errors`]: the JS SDK's backend
-    /// has no `stats`, so its storage load signal never sees a rate limit.
+    /// The rate-limited calls of [`client`](Self::client) (`client.stats.rateLimitErrors` in JS),
+    /// also reported to autoscaling as [`StorageBackend::rate_limit_errors`].
     pub fn rate_limits(&self) -> &RateLimitCounter {
         &self.rate_limits
     }
@@ -564,7 +568,10 @@ impl StorageBackend for ApifyStorageBackend {
     }
 
     // `purge` keeps the default no-op: the platform gives every run empty default storages.
-    // `rate_limit_errors` keeps the default 0, see `rate_limits`.
+
+    fn rate_limit_errors(&self) -> Vec<u64> {
+        self.rate_limits.by_attempt()
+    }
 }
 
 /// The storage backend of an Actor: [`ApifyStorageBackend`] on the platform, `local` elsewhere,

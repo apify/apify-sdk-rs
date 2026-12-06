@@ -144,6 +144,46 @@ pub(super) fn newly_added(result: &BatchAddRequestsResult) -> u64 {
     result.processed_requests.iter().filter(|p| !p.was_already_present && !p.was_already_handled).count() as u64
 }
 
+/// Fails when the platform did not take every request (`finishBatchAdd`). What the client leaves
+/// unprocessed is never safe to skip: requests still rate-limited after its retries, or a batch
+/// whose call failed. Called once the added requests are on record, so that a retry only sends
+/// the rest.
+pub(super) fn finish_batch_add(result: BatchAddRequestsResult) -> StorageResult<BatchAddRequestsResult> {
+    let unprocessed = &result.unprocessed_requests;
+    if unprocessed.is_empty() {
+        return Ok(result);
+    }
+    let sample: Vec<&str> = unprocessed.iter().take(3).map(|request| request.url.as_str()).collect();
+    Err(StorageError::Backend(
+        format!(
+            "Failed to add {} request(s) to the request queue, e.g. {}. The API client left them unprocessed after \
+             its retries.",
+            unprocessed.len(),
+            sample.join(", ")
+        )
+        .into(),
+    ))
+}
+
+/// Hands a request taken from the head back to it when its fetch does not finish: on an error,
+/// or when the fetch is dropped (the crawler's timeout), as JS hands it back when its signal
+/// aborts. Otherwise the request would stay in progress with nobody processing it.
+pub(super) struct HandBack<F: FnOnce()>(pub(super) Option<F>);
+
+impl<F: FnOnce()> HandBack<F> {
+    pub(super) fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for HandBack<F> {
+    fn drop(&mut self) {
+        if let Some(hand_back) = self.0.take() {
+            hand_back();
+        }
+    }
+}
+
 /// Adds the next page of the queue's pending requests this client does not know to the local
 /// head, in the queue's order, with their data. The last page leaves the head complete.
 async fn list_pending_page(
@@ -429,7 +469,7 @@ impl RequestQueueBackend for ApifySingleRequestQueue {
 
         result.processed_requests.extend(already_present);
         self.state.lock().estimated_total += newly_added(&result);
-        Ok(result)
+        finish_batch_add(result)
     }
 
     async fn get_request(&self, unique_key: &str) -> StorageResult<Option<Request>> {
@@ -466,7 +506,16 @@ impl RequestQueueBackend for ApifySingleRequestQueue {
             // Only requests evicted from the cache are fetched.
             let request = match cached {
                 Some(request) => Some(request),
-                None => self.get_request_by_id(&id).await?,
+                None => {
+                    let guard = HandBack(Some(|| {
+                        let mut state = self.state.lock();
+                        state.in_progress.remove(&id);
+                        state.head.push_front(id.clone());
+                    }));
+                    let request = self.get_request_by_id(&id).await?;
+                    guard.disarm();
+                    request
+                }
             };
             let mut state = self.state.lock();
             let Some(request) = request else {

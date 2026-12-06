@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::client::{RateLimitCounter, new_client};
+use crate::client::{RateLimitCounter, build_client};
 use crate::configuration::Configuration;
 
 pub use self::request_queue::RequestQueueAccess;
@@ -114,6 +114,10 @@ impl DropHook {
     }
 }
 
+/// Retries of a failed API call of the storage client (the default `storageClientOptions.maxRetries`
+/// in JS).
+const STORAGE_MAX_RETRIES: u32 = 3;
+
 /// Storages on the Apify platform.
 ///
 /// Storages are resolved as in the JS SDK:
@@ -172,10 +176,15 @@ impl ApifyStorageBackend {
     /// Storages accessed with `token` instead of [`Configuration::token`].
     pub fn with_token(configuration: Arc<Configuration>, token: Option<String>) -> Self {
         let rate_limits = RateLimitCounter::default();
-        let client = new_client(&configuration, token.as_deref(), rate_limits.clone());
+        // Crawlers leave retries of failed API calls to the storage backend (JS #906).
+        let client = build_client(&configuration, token.as_deref(), rate_limits.clone(), Some(STORAGE_MAX_RETRIES));
         // `publicBaseUrl` of the JS client: without the trailing slash, plus `/v2`.
         let public_base_url = format!("{}/v2", configuration.api_public_base_url.trim_end_matches('/'));
-        let digest = Sha256::digest(format!("{public_base_url}{}", token.as_deref().unwrap_or_default()));
+        // The platform issues a new run token on migration, reboot and resurrection, so the run's
+        // own token is identified by its user: an alias then keeps its storage.
+        let run_user_id = if token == configuration.token { configuration.user_id.as_deref() } else { None };
+        let identity = run_user_id.filter(|id| !id.is_empty()).or(token.as_deref()).unwrap_or_default();
+        let digest = Sha256::digest(format!("{public_base_url}{identity}"));
         let credentials_hash = digest.iter().take(4).map(|byte| format!("{byte:02x}")).collect();
         // A stable client key per run lets a migrated run take over its earlier locks.
         let client_key = configuration.actor_run_id.clone().unwrap_or_else(|| random_id(MAX_CLIENT_KEY_LENGTH));
@@ -345,9 +354,8 @@ impl ApifyStorageBackend {
         &self.client
     }
 
-    /// The rate-limited calls of [`client`](Self::client) (`client.stats.rateLimitErrors` in JS).
-    /// Not reported to autoscaling as [`StorageBackend::rate_limit_errors`]: the JS SDK's backend
-    /// has no `stats`, so its storage load signal never sees a rate limit.
+    /// The rate-limited calls of [`client`](Self::client) (`client.stats.rateLimitErrors` in JS),
+    /// also reported to autoscaling as [`StorageBackend::rate_limit_errors`].
     pub fn rate_limits(&self) -> &RateLimitCounter {
         &self.rate_limits
     }
@@ -560,7 +568,10 @@ impl StorageBackend for ApifyStorageBackend {
     }
 
     // `purge` keeps the default no-op: the platform gives every run empty default storages.
-    // `rate_limit_errors` keeps the default 0, see `rate_limits`.
+
+    fn rate_limit_errors(&self) -> Vec<u64> {
+        self.rate_limits.by_attempt()
+    }
 }
 
 /// The storage backend of an Actor: [`ApifyStorageBackend`] on the platform, `local` elsewhere,
@@ -673,5 +684,27 @@ mod tests {
         let backend = ApifyStorageBackend::new(configuration);
         assert_eq!(backend.credentials_hash, "8659e64f");
         assert_eq!(backend.client_key.len(), MAX_CLIENT_KEY_LENGTH);
+    }
+
+    /// The run's own token is identified by its user, which a migration keeps; another token by
+    /// itself.
+    #[test]
+    fn the_run_token_is_identified_by_its_user() {
+        let hash = |token: &str| {
+            let user = Some("user-1".to_owned());
+            let configuration = Configuration { token: Some(token.to_owned()), user_id: user, ..Default::default() };
+            ApifyStorageBackend::new(Arc::new(configuration)).credentials_hash
+        };
+        assert_eq!(hash("token"), hash("migrated-token"));
+        // createHash('sha256').update('https://api.apify.com/v2' + 'user-1').digest('hex').slice(0, 8)
+        let expected = Sha256::digest("https://api.apify.com/v2user-1");
+        assert_eq!(hash("token"), expected.iter().take(4).map(|byte| format!("{byte:02x}")).collect::<String>());
+        let configuration = Arc::new(Configuration {
+            token: Some("token".to_owned()),
+            user_id: Some("user-1".to_owned()),
+            ..Configuration::default()
+        });
+        let other = ApifyStorageBackend::with_token(configuration, Some("token".to_owned() + "-other"));
+        assert_ne!(other.credentials_hash, hash("token"));
     }
 }

@@ -31,7 +31,7 @@ async fn manager(api: &FakeApi) -> ChargingManager {
     };
     let client = apify::new_client(&configuration, None, Default::default());
     let manager = ChargingManager::new(Arc::new(configuration), client);
-    manager.init(&crawlee::core::MemoryStorageBackend::new()).await.unwrap();
+    manager.init(&crawlee::Services::in_memory()).await.unwrap();
     manager
 }
 
@@ -111,7 +111,7 @@ async fn multi_tenant_manager(api: &FakeApi, pricing_infos: Value, charged_event
     };
     let client = apify::new_client(&configuration, None, Default::default());
     let manager = ChargingManager::new(Arc::new(configuration), client);
-    manager.init(&crawlee::core::MemoryStorageBackend::new()).await.unwrap();
+    manager.init(&crawlee::Services::in_memory()).await.unwrap();
     manager
 }
 

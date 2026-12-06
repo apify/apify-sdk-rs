@@ -274,6 +274,16 @@ pub fn user_agent_suffix() -> String {
 /// A client for the API `configuration` points to, authenticated with `token` or else with
 /// [`Configuration::token`]. Its rate-limited responses are counted in `rate_limits`.
 pub fn new_client(configuration: &Configuration, token: Option<&str>, rate_limits: RateLimitCounter) -> ApifyClient {
+    build_client(configuration, token, rate_limits, None)
+}
+
+/// [`new_client`] with `max_retries` instead of the client's default.
+pub(crate) fn build_client(
+    configuration: &Configuration,
+    token: Option<&str>,
+    rate_limits: RateLimitCounter,
+    max_retries: Option<u32>,
+) -> ApifyClient {
     let started = Instant::now();
     let backend = Arc::new(ReqwestBackend::new(rate_limits));
     tracing::debug!("Created an API client for {} in {} ms", configuration.api_base_url, started.elapsed().as_millis());
@@ -284,6 +294,9 @@ pub fn new_client(configuration: &Configuration, token: Option<&str>, rate_limit
         .http_backend(backend);
     if let Some(token) = token.or(configuration.token.as_deref()) {
         builder = builder.token(token);
+    }
+    if let Some(max_retries) = max_retries {
+        builder = builder.max_retries(max_retries);
     }
     match ZstdHttpCompressor::new(configuration.api_zstd_level) {
         Ok(compressor) => builder = builder.http_compressor(Arc::new(compressor)),

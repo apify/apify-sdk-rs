@@ -306,8 +306,7 @@ impl ProxySource for ProxyConfiguration {
     /// Apify Proxy one (its username carries `session-…`) moves to the current endpoint and
     /// password, keeping the username and with it the proxy session; other given ones are returned
     /// unchanged. Custom proxies are crawlee's, which also restores the password of a saved proxy
-    /// that is still in the list (the JS SDK returns such a proxy unchanged, and the session pool
-    /// then drops it).
+    /// that is still in the list.
     async fn new_proxy_info(&self, proxy_info: Option<ProxyInfo>) -> anyhow::Result<Option<ProxyInfo>> {
         let url = match (&self.kind, proxy_info) {
             (Kind::Custom(custom), proxy_info) => return custom.new_proxy_info(proxy_info).await,

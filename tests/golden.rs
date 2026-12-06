@@ -1,6 +1,9 @@
 //! Replays the cases recorded from the JS SDK (`conformance/golden`, see
 //! `conformance/oracle/generate-golden.mts`).
 
+// `json!` with all the fields of the configuration.
+#![recursion_limit = "256"]
+
 mod common;
 
 use std::collections::HashMap;
@@ -21,6 +24,11 @@ fn configuration_from(env: &Value) -> Configuration {
     Configuration::from_sources(|name| env.get(name).cloned(), None)
 }
 
+/// A date as `JSON.stringify` writes a JS `Date`.
+fn js_date(date: chrono::DateTime<chrono::Utc>) -> String {
+    date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 /// The fields the JS `Configuration` has, from the Rust one.
 fn configuration_fields(config: &Configuration) -> serde_json::Map<String, Value> {
     let infinite_as_null = |x: f64| if x.is_finite() { json!(x) } else { Value::Null };
@@ -36,7 +44,7 @@ fn configuration_fields(config: &Configuration) -> serde_json::Map<String, Value
         "isAtHome": config.is_at_home, "userId": config.user_id, "userIsPaying": config.user_is_paying,
         "actorPermissionLevel": config.actor_permission_level,
         "maxTotalChargeUsd": infinite_as_null(config.max_total_charge_usd), "metaOrigin": config.meta_origin,
-        "testPayPerEvent": config.test_pay_per_event, "useChargingLogDataset": config.use_charging_log_dataset,
+        "testPayPerEvent": config.test_pay_per_event,
         "actorPricingInfo": config.actor_pricing_info, "chargedEventCounts": config.charged_event_counts,
         "actorStoragesJson": config.actor_storages_json,
         "inputSecretsPrivateKeyFile": config.input_secrets_private_key_file,
@@ -45,6 +53,11 @@ fn configuration_fields(config: &Configuration) -> serde_json::Map<String, Value
         "persistStateIntervalMillis": config.crawlee.persist_state_interval.as_millis() as u64,
         "purgeOnStart": config.crawlee.purge_on_start, "persistStorage": config.crawlee.persist_storage,
         "storageDir": config.crawlee.storage_dir.to_string_lossy(),
+        "actorBuildId": config.actor_build_id, "actorBuildNumber": config.actor_build_number,
+        "actorBuildTags": config.actor_build_tags, "actorFullName": config.actor_full_name,
+        "workflowKey": config.workflow_key, "startedAt": config.started_at.map(js_date),
+        "timeoutAt": config.timeout_at.map(js_date), "maxPaidDatasetItems": config.max_paid_dataset_items,
+        "dedicatedCpus": config.dedicated_cpus,
     });
     value.as_object().unwrap().clone()
 }

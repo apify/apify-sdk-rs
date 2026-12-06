@@ -8,7 +8,8 @@
 use std::sync::Arc;
 
 use apify::{ApifyStorageBackend, Configuration, RequestQueueAccess};
-use crawlee::{Request, RequestManager, Services, StorageIdentifier};
+use crawlee::core::RequestLoader as _;
+use crawlee::{Request, Services, StorageIdentifier};
 use serde_json::{Value, json};
 
 /// The configuration of a local run with the token of the environment, or `None` to skip.
@@ -39,7 +40,7 @@ async fn dataset_and_key_value_store() {
     let items: Vec<Value> = (0..250).map(|n| json!({ "n": n, "text": "x".repeat(100) })).collect();
     dataset.push_data(&items).await.unwrap();
     // The item count lags behind on the platform; the items do not.
-    let stored: Vec<Value> = dataset.get_all().await.unwrap();
+    let stored: Vec<Value> = dataset.export(&Default::default()).await.unwrap();
     assert_eq!(stored, items);
     dataset.drop_storage().await.unwrap();
 
@@ -51,7 +52,7 @@ async fn dataset_and_key_value_store() {
     assert!(store.record_exists("notes").await.unwrap());
     let url = store.get_public_url("OUTPUT").await.unwrap().unwrap();
     assert!(url.contains("/records/OUTPUT"), "{url}");
-    let keys: Vec<String> = store.keys(None).await.unwrap().into_iter().map(|item| item.key).collect();
+    let keys: Vec<String> = store.keys(None).await.unwrap();
     assert_eq!(keys, ["OUTPUT", "notes"]);
     store.drop_storage().await.unwrap();
 }
@@ -67,7 +68,7 @@ async fn single_consumer_request_queue() {
     queue.add_requests(vec![Request::new("https://example.com/first")], true).await.unwrap();
 
     let mut handled = Vec::new();
-    while !queue.is_finished().await.unwrap() {
+    while !queue.backend().is_finished().await.unwrap() {
         let Some(mut request) = queue.fetch_next_request().await.unwrap() else { continue };
         handled.push(request.url.clone());
         queue.mark_request_as_handled(&mut request).await.unwrap();
@@ -93,7 +94,7 @@ async fn shared_request_queue_with_two_consumers() {
 
     let consume = |queue: crawlee::RequestQueue| async move {
         let mut handled = Vec::new();
-        while !queue.is_finished().await.unwrap() {
+        while !queue.backend().is_finished().await.unwrap() {
             let Some(mut request) = queue.fetch_next_request().await.unwrap() else {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 continue;

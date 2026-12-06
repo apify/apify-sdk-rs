@@ -219,9 +219,12 @@ impl ProxyConfiguration {
         parts.join(",")
     }
 
-    /// A proxy URL with a new Apify Proxy session (or the next custom proxy).
-    pub fn new_url(&self) -> Option<Url> {
-        self.new_proxy_info("").map(|info| info.url)
+    /// A proxy URL with a new Apify Proxy session, or the next custom proxy (`newUrl`).
+    pub async fn new_url(&self) -> anyhow::Result<Option<String>> {
+        match &self.kind {
+            Kind::Apify { .. } => Ok(Some(self.compose_url(&self.username(&random_session_id())))),
+            Kind::Custom(custom) => custom.new_url().await,
+        }
     }
 
     /// The Apify Proxy URL of the proxy session `session_id`; `None` for custom proxies.
@@ -231,6 +234,12 @@ impl ProxyConfiguration {
 
     fn apify_url(&self, session_id: &str) -> Url {
         self.apify_url_with_username(&self.username(session_id))
+    }
+
+    /// The Apify Proxy URL with `username`, written without the trailing slash (`composeUrl`).
+    fn compose_url(&self, username: &str) -> String {
+        let url = self.apify_url_with_username(username);
+        url.as_str().strip_suffix('/').unwrap_or(url.as_str()).to_owned()
     }
 
     fn apify_url_with_username(&self, username: &str) -> Url {
@@ -291,33 +300,25 @@ impl crate::Actor {
     }
 }
 
+#[async_trait::async_trait]
 impl ProxySource for ProxyConfiguration {
-    fn new_proxy_info(&self, session_id: &str) -> Option<ProxyInfo> {
-        match &self.kind {
-            // A session of its own per crawler session: the crawler keeps the proxy of a session.
-            Kind::Apify { .. } => Some(session_proxy_info(self.apify_url(&random_session_id()))),
-            Kind::Custom(custom) => custom.new_proxy_info(session_id),
-        }
-    }
-
-    /// A restored Apify Proxy session (its username carries `session-…`) moves to the current
-    /// endpoint and password, keeping the username and with it the proxy session. Other proxies are
-    /// returned unchanged.
-    fn restored_proxy_info(&self, session_id: &str, restored: ProxyInfo) -> Option<ProxyInfo> {
-        match &self.kind {
-            Kind::Apify { .. } if has_proxy_session(&restored.username) => {
-                Some(session_proxy_info(self.apify_url_with_username(&restored.username)))
+    /// A new proxy (for Apify Proxy, with a proxy session of its own), or the given one. A given
+    /// Apify Proxy one (its username carries `session-…`) moves to the current endpoint and
+    /// password, keeping the username and with it the proxy session; other given ones are returned
+    /// unchanged. Custom proxies are crawlee's, which also restores the password of a saved proxy
+    /// that is still in the list (the JS SDK returns such a proxy unchanged, and the session pool
+    /// then drops it).
+    async fn new_proxy_info(&self, proxy_info: Option<ProxyInfo>) -> anyhow::Result<Option<ProxyInfo>> {
+        let url = match (&self.kind, proxy_info) {
+            (Kind::Custom(custom), proxy_info) => return custom.new_proxy_info(proxy_info).await,
+            (Kind::Apify { .. }, Some(proxy_info)) if has_proxy_session(&proxy_info.username) => {
+                self.compose_url(&proxy_info.username)
             }
-            Kind::Apify { .. } => Some(restored),
-            Kind::Custom(custom) => custom.restored_proxy_info(session_id, restored),
-        }
+            (Kind::Apify { .. }, Some(proxy_info)) => return Ok(Some(proxy_info)),
+            (Kind::Apify { .. }, None) => self.compose_url(&self.username(&random_session_id())),
+        };
+        Ok(Some(ProxyInfo::parse(&url)?))
     }
-}
-
-/// An Apify Proxy URL with a proxy session of its own: no other crawler session uses it, so the
-/// crawler can drop its HTTP client when the session goes.
-fn session_proxy_info(url: Url) -> ProxyInfo {
-    ProxyInfo { session_specific: true, ..ProxyInfo::from_url(url) }
 }
 
 /// Whether a proxy username has a `session-…` part (`SESSION_USERNAME_REGEX` in JS).
@@ -333,8 +334,8 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
-    #[test]
-    fn a_restored_apify_proxy_session_moves_to_the_current_endpoint() {
+    #[tokio::test]
+    async fn a_restored_apify_proxy_session_moves_to_the_current_endpoint() {
         let configuration = Configuration::default();
         let proxy = ProxyConfiguration::from_options(
             &configuration,
@@ -342,19 +343,23 @@ mod tests {
         )
         .unwrap();
 
-        let old = ProxyInfo::from_url(
-            Url::parse("http://groups-DATACENTER,session-abc,country-US:old@old-host.apify.net:8000").unwrap(),
-        );
-        let moved = proxy.restored_proxy_info("s", old).unwrap();
+        // Restored from saved session state: without the password.
+        let old = ProxyInfo {
+            password: None,
+            ..ProxyInfo::parse("http://groups-DATACENTER,session-abc,country-US:old@old-host.apify.net:8000").unwrap()
+        };
+        let moved = proxy.new_proxy_info(Some(old)).await.unwrap().unwrap();
         assert_eq!((moved.hostname.as_str(), moved.port), ("proxy.apify.com", Some(8000)));
         assert_eq!(moved.username, "groups-DATACENTER,session-abc,country-US", "the proxy session is kept");
+        assert_eq!(moved.password.as_deref(), Some(""), "the current password");
+        assert_eq!(moved.url, "http://groups-DATACENTER,session-abc,country-US@proxy.apify.com:8000");
 
-        let other = ProxyInfo::from_url(Url::parse("http://user:pass@elsewhere:8000").unwrap());
-        assert_eq!(proxy.restored_proxy_info("s", other).unwrap().hostname, "elsewhere");
+        let other = ProxyInfo::parse("http://user:pass@elsewhere:8000").unwrap();
+        assert_eq!(proxy.new_proxy_info(Some(other.clone())).await.unwrap(), Some(other));
     }
 
-    #[test]
-    fn apify_proxy_urls() {
+    #[tokio::test]
+    async fn apify_proxy_urls() {
         let configuration = Configuration::default();
         let mut proxy = ProxyConfiguration::from_options(
             &configuration,
@@ -373,9 +378,11 @@ mod tests {
             "http://groups-RESIDENTIAL+GOOGLE_SERP,session-abc,country-US:p%40ss@proxy.apify.com:8000/"
         );
 
-        let info = proxy.new_proxy_info("ignored").unwrap();
+        let info = proxy.new_proxy_info(None).await.unwrap().unwrap();
         assert_eq!((info.hostname.as_str(), info.port), ("proxy.apify.com", Some(8000)));
         assert!(info.username.contains("session-"));
+        assert!(info.url.ends_with(":p%40ss@proxy.apify.com:8000"), "no trailing slash, as in JS: {}", info.url);
+        assert_eq!(info.password.as_deref(), Some("p@ss"));
 
         let subdivision = ProxyConfiguration::from_options(
             &configuration,
@@ -405,8 +412,10 @@ mod tests {
 
         let custom = options(serde_json::json!({ "useApifyProxy": false, "proxyUrls": ["http://a:1", "http://b:2"] }));
         let custom = ProxyConfiguration::new(&configuration, &client, custom).await.unwrap().unwrap();
-        assert_eq!(custom.new_proxy_info("s").unwrap().hostname, "a");
-        assert_eq!(custom.new_proxy_info("s").unwrap().hostname, "b");
+        assert_eq!(custom.new_proxy_info(None).await.unwrap().unwrap().hostname, "a");
+        assert_eq!(custom.new_proxy_info(None).await.unwrap().unwrap().hostname, "b");
+        let saved = ProxyInfo { password: None, ..ProxyInfo::parse("http://b:2").unwrap() };
+        assert_eq!(custom.new_proxy_info(Some(saved)).await.unwrap().unwrap().hostname, "b");
 
         // Locally, no password and no token: no proxy.
         let apify = ProxyConfiguration::new(&configuration, &client, ProxyConfigurationOptions::default());

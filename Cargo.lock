@@ -628,7 +628,7 @@ dependencies = [
 [[package]]
 name = "crawlee"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#db9c9c6bbb535127820d6d1ca5d400bf7abe9b67"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#bf645411c9029475edd30741a306a12a725fa497"
 dependencies = [
  "crawlee-basic",
  "crawlee-core",
@@ -641,7 +641,7 @@ dependencies = [
 [[package]]
 name = "crawlee-basic"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#db9c9c6bbb535127820d6d1ca5d400bf7abe9b67"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#bf645411c9029475edd30741a306a12a725fa497"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -660,9 +660,11 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
  "url",
  "uuid",
@@ -671,7 +673,7 @@ dependencies = [
 [[package]]
 name = "crawlee-core"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#db9c9c6bbb535127820d6d1ca5d400bf7abe9b67"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#bf645411c9029475edd30741a306a12a725fa497"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -682,6 +684,7 @@ dependencies = [
  "crawlee-utils",
  "fancy-regex",
  "flate2",
+ "futures",
  "indexmap",
  "json5",
  "parking_lot",
@@ -701,7 +704,7 @@ dependencies = [
 [[package]]
 name = "crawlee-http"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#db9c9c6bbb535127820d6d1ca5d400bf7abe9b67"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#bf645411c9029475edd30741a306a12a725fa497"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -733,8 +736,9 @@ dependencies = [
 [[package]]
 name = "crawlee-http-client"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#db9c9c6bbb535127820d6d1ca5d400bf7abe9b67"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#bf645411c9029475edd30741a306a12a725fa497"
 dependencies = [
+ "anyhow",
  "async-trait",
  "bytes",
  "chrono",
@@ -744,6 +748,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rustls",
  "rustls-platform-verifier",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",
@@ -772,7 +777,7 @@ dependencies = [
 [[package]]
 name = "crawlee-utils"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#db9c9c6bbb535127820d6d1ca5d400bf7abe9b67"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#bf645411c9029475edd30741a306a12a725fa497"
 dependencies = [
  "chrono",
  "fancy-regex",
@@ -782,6 +787,7 @@ dependencies = [
  "quick-xml 0.42.0",
  "regex",
  "serde",
+ "serde_json",
  "thiserror",
  "tracing",
  "url",
@@ -2794,6 +2800,7 @@ dependencies = [
  "ego-tree",
  "getopts",
  "html5ever",
+ "indexmap",
  "precomputed-hash",
  "selectors 0.38.0",
  "tendril",

@@ -33,11 +33,11 @@ These are direct mappings: the client already has the endpoint, or crawlee-rs al
 | Feature | Notes |
 |---|---|
 | **Configuration** | About 45 options, env var precedence ACTOR_* > APIFY_* > CRAWLEE_*, and platform defaults (`availableMemoryRatio = 1` on the platform). It also builds the crawlee-rs `Configuration`, whose fields are public. |
-| **`get_env()`, `is_at_home()`** | Typed struct. Values ending in `_AT` are dates, some are integers, empty means none. |
+| **Run metadata, `is_at_home()`** | In `Configuration` (`get_env()` was removed, as in JS v4). Values ending in `_AT` are dates, some are integers, empty means none. |
 | **`new_client()`** | `ApifyClient::builder()` with token, API base URLs and the `SDK/x Crawlee/y` user-agent suffix. The client doesn't read env vars itself; the SDK passes them in. |
 | **Dataset backend** | `push_items` with pre-serialized items. crawlee-rs items are already `RawValue`, so a `Vec<&RawValue>` goes out without re-serializing. Chunking at about 9 MB, and a per-item size check with the JS error message. `purge` fails on the platform, as in JS. |
 | **Key-value store backend** | The client already does raw bytes plus content type, key listing, `record_exists` and signed public URLs. |
-| **Storage identifiers** | Default ids come from env vars; names map to `get_or_create(name)`; aliases resolve through `ACTOR_STORAGES_JSON`, then a persisted `__STORAGE_ALIASES_MAPPING` record, then a new unnamed storage. |
+| **Storage identifiers** | Default ids come from env vars; names map to `get_or_create(name)`; aliases resolve through `ACTOR_STORAGES_JSON`, then a persisted `APIFY_STORAGE_ALIASES_MAPPING` record, then a new unnamed storage. |
 | **`get_input()`** | The `INPUT` record (key from `ACTOR_INPUT_KEY`), or locally `INPUT` / `INPUT.json` in the working directory (or in the default store's directory, for a backend that does not read it), else an `ActorInputError` (`NotFound`, `MultipleFiles` when the input is in more than one place, `ParseFailed`). Schema defaults from `.actor/actor.json` or `INPUT_SCHEMA.json` are applied locally, top level only, as in JS. |
 | **`set_value` / `get_value` / `push_data` / `open_*`** | Thin wrappers over the default storages, plus `force_cloud`. |
 | **Platform API wrappers** | `call`, `start`, `call_task`, `abort`, `metamorph`, `reboot`, `add_webhook` and `set_status_message` wrap the client. `timeout: Inherit` uses `ACTOR_TIMEOUT_AT`. `metamorph` and `reboot` then sleep up to 5 minutes, waiting for the container to be killed. |
@@ -86,7 +86,7 @@ These are direct mappings: the client already has the endpoint, or crawlee-rs al
 
 ## Checking that it behaves like the JS SDK
 
-1. **Golden files from JS**, as in crawlee-rs. Cases: configuration from a given env, `get_env`, proxy URLs and usernames, charging math (`calculatePushDataLimit`, max counts, over-charge-by-one), input parsing and schema defaults, pseudo-URLs, request id derivation, and decrypting JS-encrypted secrets.
+1. **Golden files from JS**, as in crawlee-rs. Cases: configuration from a given env, proxy URLs and usernames, charging math (`calculatePushDataLimit`, max counts, over-charge-by-one), input parsing and schema defaults, pseudo-URLs, request id derivation, and decrypting JS-encrypted secrets.
 2. **A fake Apify API**, a local server covering the storage endpoints. It deliberately lags the queue head and can inject 429s and 500s. The request queue backends, alias persistence and charging run against it in CI, with no token.
 3. **Live integration tests** gated on `APIFY_TOKEN`: real storages, both queue modes with 2 concurrent consumers, locks and charging, similar to the client's own live tests.
 4. **End-to-end Actors on the platform**: build and run small test Actors (Dockerfile plus `.actor/`) with the Apify CLI. Scenarios: input and output, migration, abort, metamorph, PPE charging, proxy. Where JS has an equivalent e2e test, compare outputs.

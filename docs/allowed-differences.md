@@ -86,8 +86,17 @@ These differences exist to make runs cheaper or faster.
 - **"At home" has one source.** The JS SDK reads `APIFY_IS_AT_HOME` both through `Configuration`
   (coerced like a boolean, so `0` and `false` are false) and directly with `!!process.env[...]` (so
   any non-empty value is true). Here it is always `Configuration::is_at_home`.
-- **Invalid numbers are ignored.** A value such as `APIFY_PROXY_PORT=abc` falls back to the default
-  with a warning. The JS SDK throws when the configuration is constructed.
+- **Invalid numbers and dates are ignored.** A value such as `APIFY_PROXY_PORT=abc` or
+  `ACTOR_STARTED_AT=yesterday` falls back to the default with a warning. The JS SDK throws when the
+  configuration is constructed. Dates are read as RFC 3339, which the platform sets.
+
+## Proxies
+
+- **A saved custom proxy gets its password back.** A session restored from saved state has a proxy
+  without a password. For custom proxy URLs, `ProxyConfiguration` lets crawlee-rs take it from the
+  matching entry of the list; the JS SDK returns the proxy unchanged, so the session pool drops the
+  session, which looks like an oversight of its override (crawlee's own `ProxyConfiguration`
+  restores the password).
 
 ## Storages
 
@@ -100,15 +109,16 @@ These differences exist to make runs cheaper or faster.
 - **The final status message is awaited.** The JS SDK gives the request that sets the terminal
   status message 1 ms before exiting. Here it gets up to 1 s (the status message timeout), since
   a process exit in Rust cuts off requests in flight.
+- **A second `exit` waits for the first.** In the JS SDK, an `exit` called while another is in
+  progress returns at once, and the process lives on until the first one ends it. Here returning
+  could end `main` and drop the tokio runtime mid-teardown, so the second call waits instead (for
+  ever, when the first one exits the process).
 - **`fail` cannot exit with code 0.** `ExitOptions::exit_code` has no "not set" value, so `fail`
   takes 0 (the default) as not set and exits with 1; the JS SDK's `fail({ exitCode: 0 })` exits
   with 0.
 - **The Actor's functions panic before `Actor::init()`.** Calling them first is a bug in the code;
   the JS SDK warns and continues with an uninitialized Actor. `Actor::on` and `Actor::off` are the
   exception: as in JS, listeners added before `init` are queued and attached by it.
-- **`get_env` falls back to the `APIFY_*` variables.** The JS SDK reads both generations of
-  variables into one object, and a missing `ACTOR_*` variable overwrites its `APIFY_*` predecessor
-  with `null`. Here the `ACTOR_*` variable is read first and the `APIFY_*` one is the fallback.
 - **`use_state` uses the Actor's services.** The JS SDK opens the store with the global
   configuration, whatever the Actor was configured with.
 - **Pushes that handle the rejections of the dataset's schema (extra).** When a dataset's schema

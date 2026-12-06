@@ -1,6 +1,11 @@
 //! Platform events: the Apify platform sends a run's events over a websocket
 //! (`ACTOR_EVENTS_WEBSOCKET_URL`) as `{"name": ..., "data": ...}` messages. They are relayed to a
 //! crawlee-rs [`EventManager`], like `PlatformEventManager` of the JS SDK does.
+//!
+//! Only `systemInfo`, `migrating`, `aborting` and `persistState` are relayed. The platform also
+//! sends the deprecated `cpuInfo` after each `systemInfo`, for backward compatibility; it is
+//! dropped, as are messages with other names (logged at the debug level). Listen to
+//! `SystemInfo`, which has the same `is_cpu_overloaded` field.
 
 use std::time::{Duration, Instant};
 
@@ -38,7 +43,8 @@ fn system_info(data: &Value, memory_limit_bytes: Option<u64>) -> SystemInfo {
     }
 }
 
-/// Relays one platform message. Returns `false` when it is not a valid event.
+/// Relays one platform message. Returns `false` when it is not a valid event. Messages other than
+/// the four platform events are valid, but dropped.
 pub(crate) fn relay(message: &str, events: &EventManager, memory_limit_bytes: Option<u64>) -> bool {
     let Ok(Value::Object(mut message)) = serde_json::from_str::<Value>(message) else { return false };
     let Some(Value::String(name)) = message.remove("name") else { return false };
@@ -56,8 +62,8 @@ pub(crate) fn relay(message: &str, events: &EventManager, memory_limit_bytes: Op
             events.emit(Event::PersistState { is_migrating: true });
         }
         names::ABORTING => events.emit(Event::Aborting),
-        names::EXIT => events.emit(Event::Exit(Default::default())),
-        _ => events.emit(Event::Custom { name, data }),
+        names::CPU_INFO => {}
+        _ => tracing::debug!(name, %data, "Unknown platform event received"),
     }
     true
 }
@@ -188,16 +194,13 @@ mod tests {
 
     fn recorder(events: &EventManager) -> Arc<Mutex<Vec<Event>>> {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        for kind in [
-            EventKind::PersistState,
-            EventKind::SystemInfo,
-            EventKind::Migrating,
-            EventKind::Aborting,
-            EventKind::Custom,
-        ] {
+        for kind in [EventKind::PersistState, EventKind::SystemInfo, EventKind::Migrating, EventKind::Aborting] {
             let seen = seen.clone();
             events.on(kind, move |event| {
-                seen.lock().push(event);
+                // The manager emits one of these on its own when its first listener starts it.
+                if event != (Event::PersistState { is_migrating: false }) {
+                    seen.lock().push(event);
+                }
                 async {}
             });
         }
@@ -220,16 +223,29 @@ mod tests {
 
         seen.lock().clear();
         assert!(relay(r#"{"name":"migrating","data":null}"#, &events, None));
-        assert!(relay(r#"{"name":"cpuInfo","data":{"isCpuOverloaded":false}}"#, &events, None));
         assert!(!relay("not json", &events, None));
         events.wait_for_all_listeners_to_complete().await;
         let seen = seen.lock().clone();
-        assert!(seen.contains(&Event::Migrating));
-        assert!(seen.contains(&Event::PersistState { is_migrating: true }));
-        assert!(seen.contains(&Event::Custom {
-            name: "cpuInfo".to_owned(),
-            data: serde_json::json!({ "isCpuOverloaded": false })
-        }));
+        assert_eq!(seen, [Event::Migrating, Event::PersistState { is_migrating: true }]);
+    }
+
+    #[tokio::test]
+    async fn deprecated_and_unknown_platform_events_are_dropped() {
+        let events = EventManager::new(Duration::from_secs(60));
+        let seen = recorder(&events);
+        let exit = Arc::new(Mutex::new(0));
+        let exits = exit.clone();
+        events.on(EventKind::Exit, move |_| {
+            *exits.lock() += 1;
+            async {}
+        });
+
+        assert!(relay(r#"{"name":"cpuInfo","data":{"isCpuOverloaded":false}}"#, &events, None));
+        assert!(relay(r#"{"name":"somethingNew","data":{"a":1}}"#, &events, None));
+        assert!(relay(r#"{"name":"exit","data":null}"#, &events, None));
+        events.wait_for_all_listeners_to_complete().await;
+        assert_eq!(seen.lock().clone(), []);
+        assert_eq!(*exit.lock(), 0);
     }
 
     #[tokio::test]

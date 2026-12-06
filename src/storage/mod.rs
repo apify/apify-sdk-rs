@@ -34,7 +34,7 @@ pub use self::request_queue::RequestQueueAccess;
 /// The alias Crawlee for JS opens the default storage under.
 pub const DEFAULT_STORAGE_ALIAS: &str = "__default__";
 /// The record of the default key-value store holding a run's alias → storage id mapping.
-const ALIAS_MAPPING_RECORD_KEY: &str = "__STORAGE_ALIASES_MAPPING";
+const ALIAS_MAPPING_RECORD_KEY: &str = "APIFY_STORAGE_ALIASES_MAPPING";
 /// The longest client key the request queue API accepts.
 const MAX_CLIENT_KEY_LENGTH: usize = 32;
 
@@ -123,7 +123,7 @@ impl DropHook {
 ///   storage, from [`Configuration`];
 /// - an alias is the storage the Actor's schema declares for it (`ACTOR_STORAGES_JSON`), or else
 ///   an unnamed storage of its own. On the platform the aliases are remembered in the
-///   `__STORAGE_ALIASES_MAPPING` record of the default key-value store, so a migrated run
+///   `APIFY_STORAGE_ALIASES_MAPPING` record of the default key-value store, so a migrated run
 ///   reopens the same storages.
 ///
 /// With [`spill_default_request_queue_after`](Self::spill_default_request_queue_after), the run's
@@ -603,12 +603,12 @@ impl SmartStorageBackend {
 
     /// The backend storages are opened through: the cloud one on the platform or with
     /// `force_cloud` (which needs a token), the local one otherwise.
-    pub fn suitable(&self, force_cloud: bool) -> StorageResult<&dyn StorageBackend> {
+    pub fn suitable(&self, force_cloud: bool) -> StorageResult<&Arc<dyn StorageBackend>> {
         if self.configuration.is_at_home {
-            return Ok(self.cloud.as_ref());
+            return Ok(&self.cloud);
         }
         if !force_cloud {
-            return Ok(self.local.as_ref());
+            return Ok(&self.local);
         }
         if self.configuration.token.is_none() {
             return Err(StorageError::InvalidArgument(
@@ -617,7 +617,7 @@ impl SmartStorageBackend {
                     .to_owned(),
             ));
         }
-        Ok(self.cloud.as_ref())
+        Ok(&self.cloud)
     }
 
     fn current(&self) -> &dyn StorageBackend {
@@ -657,7 +657,7 @@ impl StorageBackend for SmartStorageBackend {
         self.current().teardown().await
     }
 
-    fn rate_limit_errors(&self) -> u64 {
+    fn rate_limit_errors(&self) -> Vec<u64> {
         self.current().rate_limit_errors()
     }
 }

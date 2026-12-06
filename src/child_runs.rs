@@ -19,7 +19,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 /// The key of the tracked runs in the default key-value store.
-pub const CHILD_RUNS_KVS_KEY: &str = "__ACTOR_CHILD_RUNS";
+pub const CHILD_RUNS_KVS_KEY: &str = "APIFY_ACTOR_CHILD_RUNS";
 
 /// How many times a tracked run the API reports as missing is looked up again before it counts as
 /// gone: a run started moments ago may not be on every API replica yet.
@@ -196,7 +196,9 @@ impl ChildRunTracker {
 
     async fn persist(&self, runs: &IndexMap<String, TrackedChildRun>) -> ApifyClientResult<()> {
         let store = self.services.open_key_value_store(&StorageIdentifier::Default).await.map_err(storage_error)?;
-        store.set_value(CHILD_RUNS_KVS_KEY, runs).await.map_err(storage_error)
+        crawlee::core::with_direct_storage_access(store.set_value(CHILD_RUNS_KVS_KEY, runs))
+            .await
+            .map_err(storage_error)
     }
 
     async fn get(&self, run_name: &str) -> ApifyClientResult<Option<TrackedChildRun>> {

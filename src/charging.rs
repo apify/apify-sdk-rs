@@ -38,7 +38,9 @@ use crate::storage::DEFAULT_STORAGE_ALIAS;
 
 /// The synthetic event of an item stored in the default dataset.
 pub const DEFAULT_DATASET_ITEM_EVENT: &str = "apify-default-dataset-item";
-const LOCAL_CHARGING_LOG_DATASET_NAME: &str = "charging_log";
+/// The dataset every charge of a local pay-per-event run is logged to. Underscores are not valid
+/// in storage names on the platform.
+const LOCAL_CHARGING_LOG_DATASET_NAME: &str = "charging-log";
 const PAY_PER_EVENT: &str = "PAY_PER_EVENT";
 
 /// A charge to make.
@@ -279,13 +281,6 @@ impl ChargingManager {
     /// the environment or the API. `storage` holds the local charging log dataset.
     pub async fn init(&self, storage: &dyn StorageBackend) -> Result<(), ChargingError> {
         let configuration = &self.configuration;
-        if configuration.use_charging_log_dataset && configuration.is_at_home {
-            return Err(ChargingError::Invalid(
-                "Using the ACTOR_USE_CHARGING_LOG_DATASET environment variable is only supported in a local \
-                 development environment"
-                    .to_owned(),
-            ));
-        }
         if configuration.test_pay_per_event && configuration.is_at_home {
             return Err(ChargingError::Invalid(
                 "Using the ACTOR_TEST_PAY_PER_EVENT environment variable is only supported in a local development \
@@ -319,7 +314,8 @@ impl ChargingManager {
             state.pricing_model.as_deref() == Some(PAY_PER_EVENT)
         };
 
-        if is_ppe && configuration.use_charging_log_dataset {
+        // Local pay-per-event runs log every charge into a dataset, for debugging.
+        if is_ppe && !configuration.is_at_home {
             let name = StorageIdentifier::name(LOCAL_CHARGING_LOG_DATASET_NAME);
             if configuration.crawlee.purge_on_start {
                 Dataset::open(storage, &name).await?.drop_storage().await?;
@@ -626,7 +622,9 @@ impl ChargingManager {
         }
     }
 
-    /// Sends the charges reserved by [`reserve_items`](Self::reserve_items).
+    /// Sends the charges reserved by [`reserve_items`](Self::reserve_items). When one fails, its
+    /// reservation and those of the events not sent yet are taken back, as JS counts a charge only
+    /// once it was made.
     pub(crate) async fn send_item_charges(
         &self,
         events: &[&str],
@@ -641,14 +639,22 @@ impl ChargingManager {
         for event in Self::item_events(events, is_default_dataset) {
             *counts.entry(event).or_default() += items_count as u64;
         }
-        for (event, count) in counts {
-            self.send_charge(event, count, None, None).await?;
+        for (index, (event, count)) in counts.iter().enumerate() {
+            if let Err(err) = self.send_charge(event, *count, None, None).await {
+                let mut state = self.state.lock();
+                for (event, count) in counts.iter().skip(index) {
+                    self.add_charged(&mut state, event, -(*count as i64));
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
 
+    /// The events charged for each item: the default dataset item event first, as JS charges it
+    /// when the items are stored and the named events after.
     fn item_events<'a>(events: &'a [&'a str], is_default_dataset: bool) -> impl Iterator<Item = &'a str> {
-        events.iter().copied().chain(is_default_dataset.then_some(DEFAULT_DATASET_ITEM_EVENT))
+        is_default_dataset.then_some(DEFAULT_DATASET_ITEM_EVENT).into_iter().chain(events.iter().copied())
     }
 
     /// Stores items with `store`, whose charges were reserved already: the default dataset does
@@ -707,7 +713,8 @@ impl ChargingManager {
                 entry["requestId"] = Value::String(request_id);
             }
             entry["timestamp"] = Value::String(crawlee::core::now_iso());
-            dataset.push_data(&entry).await?;
+            // Not rolled back with a storage transaction, as the charge is not.
+            crawlee::core::with_direct_storage_access(dataset.push_data(&entry)).await?;
         }
         Ok(())
     }
@@ -894,7 +901,7 @@ impl StorageBackend for ChargingStorageBackend {
         self.inner.teardown().await
     }
 
-    fn rate_limit_errors(&self) -> u64 {
+    fn rate_limit_errors(&self) -> Vec<u64> {
         self.inner.rate_limit_errors()
     }
 }
@@ -1051,7 +1058,7 @@ mod tests {
         let manager = item_manager().await;
         let storage = charged_storage(&manager);
         let dataset = Dataset::open(&storage, &StorageIdentifier::Default).await.unwrap();
-        let stored = async || dataset.get_all::<Value>().await.unwrap().len();
+        let stored = async || dataset.export::<Value>(&Default::default()).await.unwrap().len();
 
         dataset.push_data(&items(4)).await.unwrap();
         assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT), 4);

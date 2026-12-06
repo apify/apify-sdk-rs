@@ -211,7 +211,7 @@ async fn named_child_runs_are_reused_resurrected_or_replaced_after_a_restart() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("RUNS child-1 child-4 child-3"), "{stdout}");
     assert_eq!(starts(&api)[3..], ["/v2/actor-runs/child-1/resurrect", "/v2/actor-tasks/user~b/runs"]);
-    let (stored, _) = api.record(DEFAULT_STORE, "__ACTOR_CHILD_RUNS").unwrap();
+    let (stored, _) = api.record(DEFAULT_STORE, "APIFY_ACTOR_CHILD_RUNS").unwrap();
     let stored: Value = serde_json::from_slice(&stored).unwrap();
     assert_eq!(stored["a"]["status"], "RUNNING");
     assert_eq!(stored["b"]["runId"], "child-4");
@@ -244,7 +244,7 @@ async fn a_tracked_run_the_api_no_longer_returns_is_replaced_and_kept_as_lost() 
     assert!(stdout.contains("RUNS child-4 child-2 child-3"), "{stdout}");
     // A run started moments ago may not be on every API replica yet: the 404 is retried first.
     assert_eq!(api.count_calls("GET /v2/actor-runs/child-1"), 13);
-    let (stored, _) = api.record(DEFAULT_STORE, "__ACTOR_CHILD_RUNS").unwrap();
+    let (stored, _) = api.record(DEFAULT_STORE, "APIFY_ACTOR_CHILD_RUNS").unwrap();
     let stored: Value = serde_json::from_slice(&stored).unwrap();
     assert_eq!(stored["a"]["runId"], "child-4");
     assert_eq!(stored["a"]["history"][0]["runId"], "child-1");
@@ -306,7 +306,7 @@ async fn child_runs_started_with_abort_with_parent_are_aborted_gracefully_with_t
     assert_eq!(aborts.len(), 1, "{aborts:?}");
     assert_eq!(aborts[0].0, "/v2/actor-runs/child-1/abort");
     assert_eq!(aborts[0].1.get("gracefully").map(String::as_str), Some("1"));
-    let (stored, _) = api.record(DEFAULT_STORE, "__ACTOR_CHILD_RUNS").unwrap();
+    let (stored, _) = api.record(DEFAULT_STORE, "APIFY_ACTOR_CHILD_RUNS").unwrap();
     let stored: Value = serde_json::from_slice(&stored).unwrap();
     assert_eq!(stored["a"]["abortWithParent"], true);
     assert_eq!(stored["b"]["abortWithParent"], false);
@@ -779,16 +779,12 @@ async fn a_push_to_a_deleted_dataset_fails_as_not_found() {
 #[tokio::test]
 async fn local_pay_per_event_runs_log_their_charges() {
     let dir = tempfile::tempdir().unwrap();
-    let vars = [
-        ("ACTOR_TEST_PAY_PER_EVENT", "1".to_owned()),
-        ("ACTOR_USE_CHARGING_LOG_DATASET", "1".to_owned()),
-        ("ACTOR_MAX_TOTAL_CHARGE_USD", "3".to_owned()),
-    ];
+    let vars = [("ACTOR_TEST_PAY_PER_EVENT", "1".to_owned()), ("ACTOR_MAX_TOTAL_CHARGE_USD", "3".to_owned())];
     assert_exit(&run_child("ppe-local", &vars, dir.path()).await, 0);
     let items = std::fs::read_dir(dir.path().join("storage/datasets/default")).unwrap().count() - 1;
     assert_eq!(items, 3, "every event costs 1 locally");
     let log: Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.path().join("storage/datasets/charging_log/000000001.json")).unwrap(),
+        &std::fs::read_to_string(dir.path().join("storage/datasets/charging-log/000000001.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(log["eventName"], "apify-default-dataset-item");
@@ -921,7 +917,7 @@ async fn an_unreachable_events_websocket_fails_the_init_with_92() {
 #[tokio::test]
 async fn malformed_tracked_child_runs_fail_the_init_with_92() {
     let api = FakeApi::start().await;
-    api.put_record(DEFAULT_STORE, "__ACTOR_CHILD_RUNS", br#"["not", "a map"]"#, "application/json; charset=utf-8");
+    api.put_record(DEFAULT_STORE, "APIFY_ACTOR_CHILD_RUNS", br#"["not", "a map"]"#, "application/json; charset=utf-8");
     let dir = tempfile::tempdir().unwrap();
     let output = run_child("echo", &platform_env(&api, None), dir.path()).await;
     assert_exit(&output, 92);
@@ -960,6 +956,41 @@ async fn a_blocked_runtime_still_exits_after_the_timeout() {
     assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Exiting the Actor timed out after 1 seconds"), "{stdout}");
+}
+
+/// A second `exit` while one is in progress waits for it: `main` returning would drop the runtime
+/// mid-teardown. The first exit's code and status message win.
+#[tokio::test]
+async fn a_concurrent_exit_waits_for_the_one_in_progress() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("exit-concurrent", &platform_env(&api, None), dir.path()).await;
+    assert_exit(&output, 3);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("EXIT LISTENER DONE"));
+    assert_eq!(terminal_messages(&api), ["First"]);
+}
+
+/// A panic in the user function of `main` is a failure, as a throw is in JS: the run is torn down
+/// (its state saved, the terminal status message set) and exits with 91.
+#[tokio::test]
+async fn a_panicking_user_function_exits_with_91_after_the_teardown() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("panic", &platform_env(&api, None), dir.path()).await;
+    assert_exit(&output, 91);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("The user function panicked: the user function panics"));
+    let (state, _) = api.record(DEFAULT_STORE, "STATE").expect("state saved on exit");
+    assert_eq!(serde_json::from_slice::<Value>(&state).unwrap(), json!({ "count": 1 }));
+    assert_eq!(terminal_messages(&api), ["Done"]);
+}
+
+/// `Actor::open_*` give the instances the crawlers get from the services.
+#[tokio::test]
+async fn actor_storages_are_the_instances_of_the_services() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("open-shared", &[], dir.path()).await;
+    assert_exit(&output, 0);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("SHARED"));
 }
 
 /// With `exit: false`, `exit` tears the Actor down and returns, and a later `exit` ends the run.
@@ -1027,6 +1058,13 @@ async fn a_slow_or_refused_status_message_is_logged_and_skipped() {
 #[test]
 fn child() {
     let Ok(scenario) = std::env::var(SCENARIO) else { return };
+    // On a thread with a large stack: in debug builds, polling the `match` of all the scenarios
+    // takes about 1.5 MiB of stack, close to the 2 MiB of the test thread.
+    let thread = std::thread::Builder::new().stack_size(16 << 20).spawn(move || run_scenario(scenario));
+    thread.unwrap().join().unwrap();
+}
+
+fn run_scenario(scenario: String) {
     if scenario == "log" {
         let options = apify::log::LogOptions { crates: vec!["my_actor".to_owned()], buffer_startup_debug: true };
         apify::log::init(options).unwrap();
@@ -1146,7 +1184,7 @@ fn child() {
             }
             "queue-short" | "queue-pending" | "queue-pending-fail" | "queue-migrate" => {
                 Actor::main(|| async move {
-                    use crawlee::RequestManager as _;
+                    use crawlee::core::RequestLoader as _;
                     let queue =
                         Actor::open_request_queue(&crawlee::StorageIdentifier::Default, Default::default()).await?;
                     let urls: [&str; 3] = ["https://a.test/1", "https://a.test/2", "https://a.test/3"];
@@ -1170,7 +1208,7 @@ fn child() {
             }
             "queue-resumed" => {
                 Actor::main(|| async move {
-                    use crawlee::RequestManager as _;
+                    use crawlee::core::RequestLoader as _;
                     let queue =
                         Actor::open_request_queue(&crawlee::StorageIdentifier::Default, Default::default()).await?;
                     queue.add_requests(vec!["https://a.test/new".into()], false).await?;
@@ -1286,6 +1324,9 @@ fn child() {
                     let page = apify::PushOptions { charge_events: vec!["page".to_owned()], ..Default::default() };
                     let result = Actor::push_data_with(&items, &page).await;
                     assert!(matches!(result, Err(apify::PushError::Charge(_))), "the charge is refused: {result:?}");
+                    // Only the charges made are counted: the item event, not the refused one.
+                    assert_eq!(charging.charged_event_count("page"), 0);
+                    assert_eq!(charging.charged_event_count("apify-default-dataset-item"), 2);
                     Ok(())
                 })
                 .await
@@ -1331,7 +1372,7 @@ fn child() {
                     assert_eq!(charged(), 3);
                     let crawler = crawlee::BasicCrawler::builder()
                         .request_handler(|ctx: crawlee::BasicContext| async move {
-                            ctx.push_data(&json!({ "url": ctx.request().url }))?;
+                            ctx.push_data(&json!({ "url": ctx.request().url })).await?;
                             Ok(())
                         })
                         .build()?;
@@ -1613,6 +1654,46 @@ fn child() {
                 println!("RETURNED FROM EXIT");
                 Actor::exit(apify::ExitOptions { exit_code: 4, ..apify::ExitOptions::default() }).await;
                 unreachable!("exited");
+            }
+            "exit-concurrent" => {
+                Actor::main(|| async {
+                    // A slow exit listener, so that `main`'s own exit comes while this one is on.
+                    Actor::on(crawlee::core::EventKind::Exit, |_| async {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        println!("EXIT LISTENER DONE");
+                    });
+                    tokio::spawn(Actor::exit(apify::ExitOptions { exit_code: 3, ..apify::ExitOptions::message("First") }));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok(())
+                })
+                .await;
+                // `main`'s exit waits for the first one, which ends the process.
+                unreachable!("exited");
+            }
+            "panic" => {
+                let exit = apify::ExitOptions::message("Done");
+                Actor::main_with(apify::InitOptions::default(), exit, || async {
+                    let state = Actor::services().auto_saved_value("STATE", || json!({ "count": 0 })).await?;
+                    state.lock()["count"] = json!(1);
+                    panic!("the user function panics");
+                })
+                .await
+            }
+            "open-shared" => {
+                Actor::main(|| async {
+                    use crawlee::StorageIdentifier;
+                    let queue = Actor::open_request_queue(&StorageIdentifier::Default, Default::default()).await?;
+                    let same = Actor::services().open_request_queue(&StorageIdentifier::Default).await?;
+                    assert!(queue.same_storage(&same) && same.same_storage(&queue));
+                    let named = StorageIdentifier::name("named");
+                    let store = Actor::open_key_value_store(&named, Default::default()).await?;
+                    store.set_value("a", &1).await?;
+                    let again = Actor::services().open_key_value_store(&named).await?;
+                    assert_eq!(again.id(), store.id());
+                    println!("SHARED");
+                    Ok(())
+                })
+                .await
             }
             "graceful" => {
                 let var = |name: &str| std::env::var(name).unwrap().parse::<u64>().unwrap();

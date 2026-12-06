@@ -44,7 +44,7 @@ async fn run() -> anyhow::Result<()> {
         .request_handler(|ctx: HtmlContext| async move {
             let title = ctx.with_html(|doc| doc.title()).await?;
             tracing::info!("{}: {title:?}", ctx.url());
-            ctx.push_data(&serde_json::json!({ "url": ctx.url().as_str(), "title": title }))?;
+            ctx.push_data(&serde_json::json!({ "url": ctx.url().as_str(), "title": title })).await?;
             ctx.enqueue_links(EnqueueLinksOptions::new()).await?;
             Ok(())
         })

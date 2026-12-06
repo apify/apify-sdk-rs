@@ -194,16 +194,13 @@ mod tests {
 
     fn recorder(events: &EventManager) -> Arc<Mutex<Vec<Event>>> {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        for kind in [
-            EventKind::PersistState,
-            EventKind::SystemInfo,
-            EventKind::Migrating,
-            EventKind::Aborting,
-            EventKind::Custom,
-        ] {
+        for kind in [EventKind::PersistState, EventKind::SystemInfo, EventKind::Migrating, EventKind::Aborting] {
             let seen = seen.clone();
             events.on(kind, move |event| {
-                seen.lock().push(event);
+                // The manager emits one of these on its own when its first listener starts it.
+                if event != (Event::PersistState { is_migrating: false }) {
+                    seen.lock().push(event);
+                }
                 async {}
             });
         }

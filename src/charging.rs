@@ -890,7 +890,7 @@ impl StorageBackend for ChargingStorageBackend {
         self.inner.teardown().await
     }
 
-    fn rate_limit_errors(&self) -> u64 {
+    fn rate_limit_errors(&self) -> Vec<u64> {
         self.inner.rate_limit_errors()
     }
 }
@@ -1047,7 +1047,7 @@ mod tests {
         let manager = item_manager().await;
         let storage = charged_storage(&manager);
         let dataset = Dataset::open(&storage, &StorageIdentifier::Default).await.unwrap();
-        let stored = async || dataset.get_all::<Value>().await.unwrap().len();
+        let stored = async || dataset.export::<Value>(&Default::default()).await.unwrap().len();
 
         dataset.push_data(&items(4)).await.unwrap();
         assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT), 4);

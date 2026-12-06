@@ -657,7 +657,7 @@ impl StorageBackend for SmartStorageBackend {
         self.current().teardown().await
     }
 
-    fn rate_limit_errors(&self) -> u64 {
+    fn rate_limit_errors(&self) -> Vec<u64> {
         self.current().rate_limit_errors()
     }
 }

@@ -97,8 +97,8 @@ async fn store_rounds(
         if entries.is_empty() {
             return Ok(());
         }
-        let items = entries.iter().map(|entry| entry.item.clone()).collect();
-        let err = match ChargingManager::with_items_reserved(dataset.push_items(items)).await {
+        let items: Vec<_> = entries.iter().map(|entry| entry.item.clone()).collect();
+        let err = match ChargingManager::with_items_reserved(dataset.push_data(&items)).await {
             Ok(()) => return Ok(()),
             Err(err) => err,
         };

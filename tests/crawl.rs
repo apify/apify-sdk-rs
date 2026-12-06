@@ -47,7 +47,7 @@ async fn a_crawl_stores_its_queue_and_results_on_the_platform() {
         .services(services)
         .request_handler(|ctx: HtmlContext| async move {
             let title = ctx.with_html(|doc| doc.title()).await?;
-            ctx.push_data(&serde_json::json!({ "url": ctx.request().url, "title": title }))?;
+            ctx.push_data(&serde_json::json!({ "url": ctx.request().url, "title": title })).await?;
             ctx.enqueue_links(EnqueueLinksOptions::new()).await?;
             Ok(())
         })

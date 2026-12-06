@@ -5,6 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use apify::{ApifyStorageBackend, Configuration, SmartStorageBackend};
+use crawlee::core::RequestLoader as _;
 use crawlee::core::storage::backend::StorageKind;
 use crawlee::{RequestManager, Services, StorageIdentifier};
 use serde_json::{Value, json};
@@ -43,7 +44,7 @@ async fn dataset_items_are_pushed_in_order() {
     assert_eq!(stored.len(), 101);
     assert!(stored.iter().enumerate().all(|(n, item)| item["n"] == n));
 
-    let items: Vec<Value> = dataset.get_all().await.unwrap();
+    let items: Vec<Value> = dataset.export(&Default::default()).await.unwrap();
     assert_eq!(items, stored);
     let info = dataset.get_info().await.unwrap();
     assert_eq!((info.id.as_str(), info.item_count), (DEFAULT_DATASET, 101));
@@ -64,7 +65,7 @@ async fn key_value_store_records_keep_their_bytes_and_content_type() {
     assert_eq!(store.get_value::<Value>("OUTPUT").await.unwrap(), Some(json!({ "ok": true })));
     assert_eq!(store.get_text("notes").await.unwrap().as_deref(), Some("hello"));
     assert_eq!(store.get_value::<Value>("missing").await.unwrap(), None);
-    let keys: Vec<String> = store.keys(None).await.unwrap().into_iter().map(|item| item.key).collect();
+    let keys: Vec<String> = store.keys(None).await.unwrap();
     assert_eq!(keys, ["OUTPUT", "notes"]);
 
     store.delete_value("notes").await.unwrap();
@@ -314,7 +315,7 @@ async fn request_queue_serves_its_own_requests_from_the_local_cache() {
         queue.mark_request_as_handled(&mut request).await.unwrap();
     }
     assert_eq!(fetched, urls);
-    assert!(queue.is_finished().await.unwrap());
+    assert!(queue.backend().is_finished().await.unwrap());
     assert_eq!(api.count_calls("GET /v2/request-queues/default-queue/requests/"), 0, "no request was fetched by id");
     assert_eq!(api.count_calls("PUT /v2/request-queues/default-queue/requests/"), 3);
 
@@ -345,22 +346,22 @@ async fn a_lagging_head_does_not_finish_the_queue_early() {
     queue.add_requests(vec!["https://a.test/1".into(), "https://a.test/2".into()], false).await.unwrap();
     let mut first = queue.fetch_next_request().await.unwrap().unwrap();
     // The platform head does not show the requests yet, the local estimate does.
-    assert!(!queue.is_finished().await.unwrap());
+    assert!(!queue.backend().is_finished().await.unwrap());
     queue.mark_request_as_handled(&mut first).await.unwrap();
 
     // A reclaimed request goes back to the local head right away.
     let second = queue.fetch_next_request().await.unwrap().unwrap();
     queue.reclaim_request(&second, false).await.unwrap();
-    assert!(!queue.is_finished().await.unwrap());
+    assert!(!queue.backend().is_finished().await.unwrap());
     let mut second = queue.fetch_next_request().await.unwrap().unwrap();
     assert_eq!(second.url, "https://a.test/2");
     queue.mark_request_as_handled(&mut second).await.unwrap();
-    assert!(queue.is_finished().await.unwrap());
+    assert!(queue.backend().is_finished().await.unwrap());
 }
 
-/// The readiness check of the crawler: `is_empty`, then `is_finished`.
+/// The readiness check of the crawler: `is_empty`, then `is_finished` of the backend.
 async fn check_readiness(queue: &crawlee::RequestQueue) -> (bool, bool) {
-    (queue.is_empty().await.unwrap(), queue.is_finished().await.unwrap())
+    (queue.backend().is_empty().await.unwrap(), queue.backend().is_finished().await.unwrap())
 }
 
 const HEAD: &str = "GET /v2/request-queues/default-queue/head";
@@ -493,7 +494,7 @@ async fn requests_others_add_are_fetched_only_until_this_client_knows_the_queue(
     assert_eq!(request.url, "https://other.test/before");
     assert_eq!(api.count_calls("GET /v2/request-queues/default-queue/requests/"), 0, "listed with its data");
     queue.mark_request_as_handled(&mut request).await.unwrap();
-    assert!(queue.is_finished().await.unwrap());
+    assert!(queue.backend().is_finished().await.unwrap());
 
     api.add_request(DEFAULT_QUEUE, "https://other.test/after");
     assert_eq!(check_readiness(&queue).await, (true, true), "the queue is this client's");
@@ -530,7 +531,7 @@ async fn a_resurrected_run_deduplicates_from_the_prefetched_queue() {
     let mut request = queue.fetch_next_request().await.unwrap().unwrap();
     assert_eq!(request.url, "https://a.test/2");
     queue.mark_request_as_handled(&mut request).await.unwrap();
-    assert!(queue.is_finished().await.unwrap());
+    assert!(queue.backend().is_finished().await.unwrap());
 }
 
 #[tokio::test]
@@ -547,7 +548,7 @@ async fn rate_limited_calls_are_retried_and_counted_by_attempt() {
     // As in the JS SDK, whose `ApifyStorageBackend` has no `stats`: the storage load signal of
     // autoscaling sees no rate limits.
     use crawlee::core::StorageBackend as _;
-    assert_eq!(backend.rate_limit_errors(), 0);
+    assert!(backend.rate_limit_errors().is_empty());
 }
 
 #[tokio::test]
@@ -604,7 +605,7 @@ async fn shared_queues_hand_each_request_to_one_consumer() {
 
     let consume = |queue: crawlee::RequestQueue| async move {
         let mut handled = Vec::new();
-        while !queue.is_finished().await.unwrap() {
+        while !queue.backend().is_finished().await.unwrap() {
             let Some(mut request) = queue.fetch_next_request().await.unwrap() else {
                 tokio::task::yield_now().await;
                 continue;
@@ -632,7 +633,7 @@ async fn a_reclaimed_shared_request_is_unlocked_for_others() {
 
     let request = first.fetch_next_request().await.unwrap().unwrap();
     assert!(second.fetch_next_request().await.unwrap().is_none(), "locked by the first consumer");
-    assert!(!second.is_finished().await.unwrap(), "another consumer holds a lock");
+    assert!(!second.backend().is_finished().await.unwrap(), "another consumer holds a lock");
     let id = request.id.clone().unwrap();
     assert!(first.backend().extend_request_processing_time(&id, std::time::Duration::from_secs(60)).await.unwrap());
 
@@ -640,8 +641,8 @@ async fn a_reclaimed_shared_request_is_unlocked_for_others() {
     let mut again = second.fetch_next_request().await.unwrap().expect("unlocked by the reclaim");
     assert_eq!(again.url, "https://a.test/only");
     second.mark_request_as_handled(&mut again).await.unwrap();
-    assert!(second.is_finished().await.unwrap());
-    assert!(first.is_finished().await.unwrap());
+    assert!(second.backend().is_finished().await.unwrap());
+    assert!(first.backend().is_finished().await.unwrap());
 }
 
 #[tokio::test]
@@ -686,7 +687,7 @@ async fn a_short_run_keeps_its_default_queue_in_memory() {
     while let Some(mut request) = queue.fetch_next_request().await.unwrap() {
         queue.mark_request_as_handled(&mut request).await.unwrap();
     }
-    assert!(queue.is_finished().await.unwrap());
+    assert!(queue.backend().is_finished().await.unwrap());
     assert_eq!(queue.get_info().await.unwrap().id, DEFAULT_QUEUE);
     assert_eq!(queue.handled_count().await.unwrap(), 2);
     assert_eq!(queue_calls(&api), [QUEUE_CHECK], "only the check that the queue is empty");
@@ -727,18 +728,19 @@ async fn a_run_past_the_switch_commits_its_queue_with_the_handled_requests_as_ha
     }
     let rest_urls: Vec<&str> = rest.iter().map(|request| request.url.as_str()).collect();
     assert_eq!(rest_urls, ["https://a.test/3", "https://a.test/4"]);
-    assert!(!queue.is_finished().await.unwrap());
+    assert!(!queue.backend().is_finished().await.unwrap());
     queue.mark_request_as_handled(&mut running).await.unwrap().unwrap();
     for mut request in rest {
         queue.mark_request_as_handled(&mut request).await.unwrap();
     }
-    assert!(queue.is_finished().await.unwrap());
+    assert!(queue.backend().is_finished().await.unwrap());
     assert!(!platform_request(&api, urls[1]).unwrap()["handledAt"].is_null());
     let info = queue.get_info().await.unwrap();
     assert_eq!((info.id.as_str(), info.total_request_count, info.handled_request_count), (DEFAULT_QUEUE, 4, 4));
 
     // A client that never saw the requests learns from the platform that they were handled.
-    let fresh = crawlee::RequestQueue::from_backend(queue.backend().clone());
+    let fresh =
+        crawlee::RequestQueue::from_backend(queue.id(), queue.name().map(str::to_owned), queue.backend().clone());
     let again = fresh.add_request("https://a.test/1", false).await.unwrap();
     assert!(again.was_already_present && again.was_already_handled);
 }
@@ -773,7 +775,7 @@ async fn a_queue_holding_only_handled_requests_or_that_cannot_be_checked_is_on_t
     queue.add_request("https://a.test/done", false).await.unwrap();
     let mut done = queue.fetch_next_request().await.unwrap().unwrap();
     queue.mark_request_as_handled(&mut done).await.unwrap();
-    assert!(queue.is_finished().await.unwrap());
+    assert!(queue.backend().is_finished().await.unwrap());
     let resumed = spilling_backend(&api, std::time::Duration::from_secs(30));
     resumed.create_request_queue_backend(&StorageIdentifier::Default).await.unwrap();
     assert_eq!(resumed.unhandled_requests_in_memory(), 0);

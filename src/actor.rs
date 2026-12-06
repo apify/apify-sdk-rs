@@ -1050,7 +1050,7 @@ impl Actor {
         let charging = &state().charging;
         if !charging.is_pay_per_event() {
             let count = items.len() as u64;
-            dataset.push_items(items).await?;
+            dataset.push_data(&items).await?;
             // Warns that the Actor is not pay-per-event.
             let mut result = None;
             for event in events {
@@ -1062,7 +1062,7 @@ impl Actor {
             return Ok(charge);
         }
         let stored = items.len();
-        if let Err(err) = ChargingManager::with_items_reserved(dataset.push_items(items)).await {
+        if let Err(err) = ChargingManager::with_items_reserved(dataset.push_data(&items)).await {
             charging.unreserve_items(events, is_default_dataset, stored);
             return Err(err.into());
         }

@@ -71,10 +71,10 @@ async fn the_password_comes_from_the_account_and_access_is_checked() {
     assert!(username.starts_with("groups-RESIDENTIAL,session-"), "{username}");
     assert_eq!(password, "proxy-secret", "fetched from users/me");
 
-    let first = proxy.new_proxy_info("s1").unwrap();
-    let second = proxy.new_proxy_info("s2").unwrap();
+    let first = proxy.new_proxy_info(None).await.unwrap().unwrap();
+    let second = proxy.new_proxy_info(None).await.unwrap().unwrap();
     assert_ne!(first.username, second.username, "a new Apify Proxy session per crawler session");
-    assert_eq!(first.password, "proxy-secret");
+    assert_eq!(first.password.as_deref(), Some("proxy-secret"));
 }
 
 #[tokio::test]

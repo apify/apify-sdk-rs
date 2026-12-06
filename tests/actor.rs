@@ -1149,7 +1149,7 @@ fn run_scenario(scenario: String) {
             }
             "queue-short" | "queue-pending" | "queue-pending-fail" | "queue-migrate" => {
                 Actor::main(|| async move {
-                    use crawlee::RequestManager as _;
+                    use crawlee::core::RequestLoader as _;
                     let queue =
                         Actor::open_request_queue(&crawlee::StorageIdentifier::Default, Default::default()).await?;
                     let urls: [&str; 3] = ["https://a.test/1", "https://a.test/2", "https://a.test/3"];
@@ -1173,7 +1173,7 @@ fn run_scenario(scenario: String) {
             }
             "queue-resumed" => {
                 Actor::main(|| async move {
-                    use crawlee::RequestManager as _;
+                    use crawlee::core::RequestLoader as _;
                     let queue =
                         Actor::open_request_queue(&crawlee::StorageIdentifier::Default, Default::default()).await?;
                     queue.add_requests(vec!["https://a.test/new".into()], false).await?;
@@ -1334,7 +1334,7 @@ fn run_scenario(scenario: String) {
                     assert_eq!(charged(), 3);
                     let crawler = crawlee::BasicCrawler::builder()
                         .request_handler(|ctx: crawlee::BasicContext| async move {
-                            ctx.push_data(&json!({ "url": ctx.request().url }))?;
+                            ctx.push_data(&json!({ "url": ctx.request().url })).await?;
                             Ok(())
                         })
                         .build()?;

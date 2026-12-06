@@ -10,7 +10,7 @@ use apify_client::{
     ActorStartOptions, ApifyClient, ApifyClientError, ApifyClientResult, RunResurrectOptions, TaskStartOptions,
 };
 use chrono::Utc;
-use crawlee::core::{SerdeState, StorageResult};
+use crawlee::core::{AutoSavedValue, StorageResult};
 use indexmap::IndexMap;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -354,7 +354,7 @@ impl Actor {
     pub async fn use_state<T>(
         key: Option<&str>,
         default: impl Fn() -> T + Send + Sync + 'static,
-    ) -> StorageResult<Arc<SerdeState<T>>>
+    ) -> StorageResult<Arc<AutoSavedValue<T>>>
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {

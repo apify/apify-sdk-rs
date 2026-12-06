@@ -90,14 +90,6 @@ These differences exist to make runs cheaper or faster.
   `ACTOR_STARTED_AT=yesterday` falls back to the default with a warning. The JS SDK throws when the
   configuration is constructed. Dates are read as RFC 3339, which the platform sets.
 
-## Proxies
-
-- **A saved custom proxy gets its password back.** A session restored from saved state has a proxy
-  without a password. For custom proxy URLs, `ProxyConfiguration` lets crawlee-rs take it from the
-  matching entry of the list; the JS SDK returns the proxy unchanged, so the session pool drops the
-  session, which looks like an oversight of its override (crawlee's own `ProxyConfiguration`
-  restores the password).
-
 ## Storages
 
 - **Listed keys have an empty content type.** The API does not report content types when it lists

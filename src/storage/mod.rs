@@ -175,7 +175,11 @@ impl ApifyStorageBackend {
         let client = new_client(&configuration, token.as_deref(), rate_limits.clone());
         // `publicBaseUrl` of the JS client: without the trailing slash, plus `/v2`.
         let public_base_url = format!("{}/v2", configuration.api_public_base_url.trim_end_matches('/'));
-        let digest = Sha256::digest(format!("{public_base_url}{}", token.as_deref().unwrap_or_default()));
+        // The platform issues a new run token on migration, reboot and resurrection, so the run's
+        // own token is identified by its user: an alias then keeps its storage.
+        let run_user_id = if token == configuration.token { configuration.user_id.as_deref() } else { None };
+        let identity = run_user_id.filter(|id| !id.is_empty()).or(token.as_deref()).unwrap_or_default();
+        let digest = Sha256::digest(format!("{public_base_url}{identity}"));
         let credentials_hash = digest.iter().take(4).map(|byte| format!("{byte:02x}")).collect();
         // A stable client key per run lets a migrated run take over its earlier locks.
         let client_key = configuration.actor_run_id.clone().unwrap_or_else(|| random_id(MAX_CLIENT_KEY_LENGTH));
@@ -673,5 +677,27 @@ mod tests {
         let backend = ApifyStorageBackend::new(configuration);
         assert_eq!(backend.credentials_hash, "8659e64f");
         assert_eq!(backend.client_key.len(), MAX_CLIENT_KEY_LENGTH);
+    }
+
+    /// The run's own token is identified by its user, which a migration keeps; another token by
+    /// itself.
+    #[test]
+    fn the_run_token_is_identified_by_its_user() {
+        let hash = |token: &str| {
+            let user = Some("user-1".to_owned());
+            let configuration = Configuration { token: Some(token.to_owned()), user_id: user, ..Default::default() };
+            ApifyStorageBackend::new(Arc::new(configuration)).credentials_hash
+        };
+        assert_eq!(hash("token"), hash("migrated-token"));
+        // createHash('sha256').update('https://api.apify.com/v2' + 'user-1').digest('hex').slice(0, 8)
+        let expected = Sha256::digest("https://api.apify.com/v2user-1");
+        assert_eq!(hash("token"), expected.iter().take(4).map(|byte| format!("{byte:02x}")).collect::<String>());
+        let configuration = Arc::new(Configuration {
+            token: Some("token".to_owned()),
+            user_id: Some("user-1".to_owned()),
+            ..Configuration::default()
+        });
+        let other = ApifyStorageBackend::with_token(configuration, Some("token".to_owned() + "-other"));
+        assert_ne!(other.credentials_hash, hash("token"));
     }
 }

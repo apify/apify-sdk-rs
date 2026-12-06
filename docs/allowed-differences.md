@@ -90,6 +90,14 @@ These differences exist to make runs cheaper or faster.
   `ACTOR_STARTED_AT=yesterday` falls back to the default with a warning. The JS SDK throws when the
   configuration is constructed. Dates are read as RFC 3339, which the platform sets.
 
+## Proxies
+
+- **A saved custom proxy gets its password back.** A session restored from saved state has a proxy
+  without a password. For custom proxy URLs, `ProxyConfiguration` lets crawlee-rs take it from the
+  matching entry of the list; the JS SDK returns the proxy unchanged, so the session pool drops the
+  session, which looks like an oversight of its override (crawlee's own `ProxyConfiguration`
+  restores the password).
+
 ## Storages
 
 - **Listed keys have an empty content type.** The API does not report content types when it lists
@@ -101,6 +109,10 @@ These differences exist to make runs cheaper or faster.
 - **The final status message is awaited.** The JS SDK gives the request that sets the terminal
   status message 1 ms before exiting. Here it gets up to 1 s (the status message timeout), since
   a process exit in Rust cuts off requests in flight.
+- **A second `exit` waits for the first.** In the JS SDK, an `exit` called while another is in
+  progress returns at once, and the process lives on until the first one ends it. Here returning
+  could end `main` and drop the tokio runtime mid-teardown, so the second call waits instead (for
+  ever, when the first one exits the process).
 - **`fail` cannot exit with code 0.** `ExitOptions::exit_code` has no "not set" value, so `fail`
   takes 0 (the default) as not set and exits with 1; the JS SDK's `fail({ exitCode: 0 })` exits
   with 0.

@@ -603,12 +603,12 @@ impl SmartStorageBackend {
 
     /// The backend storages are opened through: the cloud one on the platform or with
     /// `force_cloud` (which needs a token), the local one otherwise.
-    pub fn suitable(&self, force_cloud: bool) -> StorageResult<&dyn StorageBackend> {
+    pub fn suitable(&self, force_cloud: bool) -> StorageResult<&Arc<dyn StorageBackend>> {
         if self.configuration.is_at_home {
-            return Ok(self.cloud.as_ref());
+            return Ok(&self.cloud);
         }
         if !force_cloud {
-            return Ok(self.local.as_ref());
+            return Ok(&self.local);
         }
         if self.configuration.token.is_none() {
             return Err(StorageError::InvalidArgument(
@@ -617,7 +617,7 @@ impl SmartStorageBackend {
                     .to_owned(),
             ));
         }
-        Ok(self.cloud.as_ref())
+        Ok(&self.cloud)
     }
 
     fn current(&self) -> &dyn StorageBackend {

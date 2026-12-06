@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::io::Write as _;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -15,6 +16,7 @@ use crawlee::core::storage::backend::StorageBackend;
 use crawlee::core::storage::dataset::serialize_items;
 use crawlee::core::{Event, EventKind, EventManager, StatusLevel};
 use crawlee::{Dataset, KeyValueStore, RequestQueue, Services, StorageIdentifier};
+use futures_util::FutureExt as _;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -184,7 +186,8 @@ struct Inner {
     platform_storage: Option<Arc<ApifyStorageBackend>>,
     charging: Arc<ChargingManager>,
     services: Services,
-    exiting: AtomicBool,
+    /// Whether an [`Actor::exit`] is in progress. A concurrent one waits for it to finish.
+    exiting: tokio::sync::watch::Sender<bool>,
     rebooting: AtomicBool,
     handlers: Mutex<Handlers>,
     websocket: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -283,7 +286,7 @@ fn flush_and_exit(code: i32) -> ! {
 
 impl Actor {
     /// Runs `user_function` as an Actor: [`Actor::init`], the function, then [`Actor::exit`].
-    /// When the function fails, the error is logged and the run exits with code 91.
+    /// When the function fails or panics, the error is logged and the run exits with code 91.
     ///
     /// ```no_run
     /// # use apify::Actor;
@@ -314,10 +317,20 @@ impl Actor {
             tracing::error!("Initializing the Actor failed: {err}");
             flush_and_exit(exit_codes::ERROR_UNKNOWN);
         }
-        match user_function().await {
-            Ok(()) => Self::exit(exit).await,
-            Err(err) => {
+        // A panic counts as a failure too, as anything thrown does in JS: the hook has reported it.
+        match AssertUnwindSafe(user_function()).catch_unwind().await {
+            Ok(Ok(())) => Self::exit(exit).await,
+            Ok(Err(err)) => {
                 tracing::error!("{err:?}");
+                Self::exit(ExitOptions { exit_code: exit_codes::ERROR_USER_FUNCTION_THREW, ..exit }).await;
+            }
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("Box<dyn Any>");
+                tracing::error!("The user function panicked: {message}");
                 Self::exit(ExitOptions { exit_code: exit_codes::ERROR_USER_FUNCTION_THREW, ..exit }).await;
             }
         }
@@ -413,7 +426,7 @@ impl Actor {
             platform_storage,
             charging,
             services,
-            exiting: AtomicBool::new(false),
+            exiting: tokio::sync::watch::Sender::new(false),
             rebooting: AtomicBool::new(false),
             handlers: Mutex::default(),
             websocket: Mutex::default(),
@@ -639,10 +652,20 @@ impl Actor {
     /// Ends the run: stops the events (after a final `PersistState`), waits for their listeners,
     /// tears the storages down, sets the terminal status message and exits the process with
     /// [`ExitOptions::exit_code`]. If this takes longer than [`ExitOptions::timeout`], the process
-    /// exits anyway. Returns only with [`ExitOptions::exit`] set to `false`, or when already exiting.
+    /// exits anyway. Returns only with [`ExitOptions::exit`] set to `false`.
+    ///
+    /// A call while another exit is in progress does nothing but wait for it (JS skips it, and its
+    /// process stays alive until the first exit ends it; here, returning could end `main` and drop
+    /// the runtime mid-teardown).
     pub async fn exit(options: ExitOptions) {
-        if state().exiting.swap(true, Ordering::AcqRel) {
-            tracing::debug!("Actor::exit() called while already exiting, skipping");
+        let mut first = false;
+        state().exiting.send_if_modified(|exiting| {
+            first = !std::mem::replace(exiting, true);
+            first
+        });
+        if !first {
+            tracing::debug!("Actor::exit() called while already exiting, waiting for it");
+            let _ = state().exiting.subscribe().wait_for(|exiting| !exiting).await;
             return;
         }
         let events = Self::events().clone();
@@ -698,10 +721,10 @@ impl Actor {
             websocket.abort();
         }
 
-        state().exiting.store(false, Ordering::Release);
         if options.exit {
             flush_and_exit(options.exit_code);
         }
+        state().exiting.send_replace(false);
     }
 
     /// [`exit`](Self::exit) with exit code 1, or the code of `options` when it is not 0.
@@ -834,29 +857,38 @@ impl Actor {
         Ok(())
     }
 
-    fn storage_for(options: OpenOptions) -> crawlee::core::StorageResult<&'static dyn StorageBackend> {
+    /// The services storages are opened through: those of the run, or, for `force_cloud` off the
+    /// platform, the same over the cloud storage. Either way, a storage opened twice is one
+    /// instance, shared with the crawlers (`StorageInstanceManager` in JS).
+    fn services_for(options: OpenOptions) -> crawlee::core::StorageResult<std::borrow::Cow<'static, Services>> {
+        let services = &state().services;
         match &state().smart {
-            Some(smart) => smart.suitable(options.force_cloud),
-            None => Ok(state().storage.as_ref()),
+            Some(smart) if options.force_cloud && !state().configuration.is_at_home => {
+                Ok(std::borrow::Cow::Owned(services.with_parts(None, Some(smart.suitable(true)?.clone()))))
+            }
+            _ => Ok(std::borrow::Cow::Borrowed(services)),
         }
     }
 
+    /// Opens a dataset of the run, the default one with [`StorageIdentifier::Default`].
     pub async fn open_dataset(id: &StorageIdentifier, options: OpenOptions) -> crawlee::core::StorageResult<Dataset> {
-        Dataset::open(Self::storage_for(options)?, id).await
+        Self::services_for(options)?.open_dataset(id).await
     }
 
+    /// Opens a key-value store of the run, the default one with [`StorageIdentifier::Default`].
     pub async fn open_key_value_store(
         id: &StorageIdentifier,
         options: OpenOptions,
     ) -> crawlee::core::StorageResult<KeyValueStore> {
-        KeyValueStore::open(Self::storage_for(options)?, id).await
+        Self::services_for(options)?.open_key_value_store(id).await
     }
 
+    /// Opens a request queue of the run, the default one with [`StorageIdentifier::Default`].
     pub async fn open_request_queue(
         id: &StorageIdentifier,
         options: OpenOptions,
     ) -> crawlee::core::StorageResult<RequestQueue> {
-        RequestQueue::open(Self::storage_for(options)?, id).await
+        Self::services_for(options)?.open_request_queue(id).await
     }
 
     /// The pay-per-event charges of the run.

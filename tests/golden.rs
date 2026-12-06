@@ -106,7 +106,7 @@ async fn charging() {
         configuration.token = Some(common::TOKEN.to_owned());
         let client = apify::new_client(&configuration, None, Default::default());
         let manager = ChargingManager::new(Arc::new(configuration), client);
-        manager.init(&crawlee::core::MemoryStorageBackend::new()).await.unwrap();
+        manager.init(&crawlee::Services::in_memory()).await.unwrap();
 
         let operations = case["operations"].as_array().unwrap();
         for (operation, expected) in operations.iter().zip(case["expected"].as_array().unwrap()) {

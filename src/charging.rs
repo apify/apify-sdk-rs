@@ -25,7 +25,8 @@ use crawlee::core::storage::backend::{
     DatasetBackend, DatasetInfo, DatasetItem, DatasetListOptions, KeyValueStoreBackend, PaginatedList,
     RequestQueueBackend, StorageBackend, StorageKind,
 };
-use crawlee::{Dataset, StorageIdentifier};
+use crawlee::core::{RecoverableState, RecoverableStateOptions};
+use crawlee::{Dataset, Services, StorageIdentifier};
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -41,6 +42,16 @@ pub const DEFAULT_DATASET_ITEM_EVENT: &str = "apify-default-dataset-item";
 /// The dataset every charge of a local pay-per-event run is logged to. Underscores are not valid
 /// in storage names on the platform.
 const LOCAL_CHARGING_LOG_DATASET_NAME: &str = "charging-log";
+/// Key of the default key-value store record that carries the charged event counts across a
+/// container restart (`CHARGING_STATE_KEY`).
+pub const CHARGING_STATE_KEY: &str = "APIFY_ACTOR_CHARGING_STATE";
+
+/// The persisted charging state: the charged count of each event.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChargingRecord {
+    charged_event_counts: IndexMap<String, u64>,
+}
 const PAY_PER_EVENT: &str = "PAY_PER_EVENT";
 
 /// A charge to make.
@@ -140,8 +151,6 @@ struct State {
     pricing_model: Option<String>,
     max_total_charge_usd: f64,
     prices: IndexMap<String, EventPrice>,
-    /// Charged count and amount by event.
-    charged: IndexMap<String, (u64, f64)>,
     not_ppe_warning_printed: bool,
     /// Charges made with an idempotency key, by key, in the order they expire.
     idempotent: IndexMap<String, IdempotentCharge>,
@@ -233,6 +242,9 @@ pub struct ChargingManager {
     configuration: Arc<Configuration>,
     client: ApifyClient,
     state: Mutex<State>,
+    /// The charged event counts, persisted to the default key-value store in a pay-per-event run
+    /// on the platform. Set by [`init`](Self::init).
+    charged: std::sync::OnceLock<RecoverableState<ChargingRecord>>,
     log_dataset: tokio::sync::OnceCell<Dataset>,
     /// The run and the Actor from the API, fetched once. A failed fetch is tried again next time.
     current_run: tokio::sync::OnceCell<Option<ActorRun>>,
@@ -252,6 +264,7 @@ impl ChargingManager {
             configuration,
             client,
             state: Mutex::new(State { max_total_charge_usd, ..State::default() }),
+            charged: std::sync::OnceLock::new(),
             log_dataset: tokio::sync::OnceCell::new(),
             current_run: tokio::sync::OnceCell::new(),
             current_actor: tokio::sync::OnceCell::new(),
@@ -279,7 +292,7 @@ impl ChargingManager {
 
     /// Loads the pricing and what was charged so far (by an earlier incarnation of the run), from
     /// the environment or the API. `storage` holds the local charging log dataset.
-    pub async fn init(&self, storage: &dyn StorageBackend) -> Result<(), ChargingError> {
+    pub async fn init(&self, services: &Services) -> Result<(), ChargingError> {
         let configuration = &self.configuration;
         if configuration.test_pay_per_event && configuration.is_at_home {
             return Err(ChargingError::Invalid(
@@ -305,22 +318,34 @@ impl ChargingManager {
                 }
                 state.max_total_charge_usd = max_total_charge_usd;
             }
-            state.charged.clear();
-            for (name, count) in charged_counts {
-                let price = state.prices.get(&name).map_or(0.0, |p| p.price);
-                state.charged.insert(name, (count, count as f64 * price));
-            }
-            state.initialized = true;
             state.pricing_model.as_deref() == Some(PAY_PER_EVENT)
         };
+
+        // The platform fills the env var with the counts recorded when the run started, so after a
+        // reboot, migration or restart they miss what an earlier container charged. On the platform
+        // the counts are therefore also kept in the default key-value store, and the persisted ones
+        // take over where they are higher. A multi-tenant run has no counts of its own to keep.
+        let persistence_enabled = configuration.is_at_home && is_ppe && !multi_tenant;
+        let options = RecoverableStateOptions::new(CHARGING_STATE_KEY, ChargingRecord::default)
+            .persistence_enabled(persistence_enabled);
+        let charged = self.charged.get_or_init(|| RecoverableState::new(services, options));
+        charged.initialize().await?;
+        {
+            let mut record = charged.current_value();
+            for (name, count) in charged_counts {
+                let persisted = record.charged_event_counts.entry(name).or_default();
+                *persisted = (*persisted).max(count);
+            }
+        }
+        self.state.lock().initialized = true;
 
         // Local pay-per-event runs log every charge into a dataset, for debugging.
         if is_ppe && !configuration.is_at_home {
             let name = StorageIdentifier::name(LOCAL_CHARGING_LOG_DATASET_NAME);
             if configuration.crawlee.purge_on_start {
-                Dataset::open(storage, &name).await?.drop_storage().await?;
+                services.open_dataset(&name).await?.drop_storage().await?;
             }
-            let dataset = Dataset::open(storage, &name).await?;
+            let dataset = services.open_dataset(&name).await?;
             let _ = self.log_dataset.set(dataset);
         }
         Ok(())
@@ -409,7 +434,17 @@ impl ChargingManager {
     }
 
     pub fn charged_event_count(&self, event_name: &str) -> u64 {
-        self.state.lock().charged.get(event_name).map_or(0, |(count, _)| *count)
+        self.charged
+            .get()
+            .map_or(0, |charged| charged.current_value().charged_event_counts.get(event_name).copied().unwrap_or(0))
+    }
+
+    /// Saves the charged event counts one last time and stops saving them on events, so that a
+    /// resurrected run continues from them (`teardown`).
+    pub(crate) async fn teardown(&self) {
+        if let Some(charged) = self.charged.get() {
+            charged.teardown().await;
+        }
     }
 
     /// Charges for `count` events, as far as the budget allows. When it allows fewer, one more is
@@ -584,16 +619,16 @@ impl ChargingManager {
     }
 
     /// Adds `count` (or takes it back, when negative) to what was charged for `event_name`.
-    fn add_charged(&self, state: &mut State, event_name: &str, count: i64) {
+    ///
+    /// The state lock is taken to keep the order of the locks: the state's, then the counts'.
+    fn add_charged(&self, _state: &mut State, event_name: &str, count: i64) {
         if count == 0 {
             return;
         }
-        // Unknown events cost 1 locally, so that the budget can be reached in development.
-        let price =
-            state.prices.get(event_name).map_or(if self.configuration.is_at_home { 0.0 } else { 1.0 }, |p| p.price);
-        let entry = state.charged.entry(event_name.to_owned()).or_insert((0, 0.0));
-        entry.0 = entry.0.saturating_add_signed(count);
-        entry.1 += count as f64 * price;
+        let Some(charged) = self.charged.get() else { return };
+        let mut record = charged.current_value();
+        let entry = record.charged_event_counts.entry(event_name.to_owned()).or_default();
+        *entry = entry.saturating_add_signed(count);
     }
 
     /// Reserves the charges of as many of `items_count` items as the budget allows, each charged
@@ -719,13 +754,21 @@ impl ChargingManager {
         Ok(())
     }
 
+    /// The amount charged: the counts at the current prices (unknown events cost 1 locally).
     fn total_charged_amount_of(&self, state: &State) -> f64 {
-        js_to_fixed(state.charged.values().map(|(_, amount)| amount).sum(), 6)
+        let Some(charged) = self.charged.get() else { return 0.0 };
+        let record = charged.current_value();
+        let amounts = record.charged_event_counts.iter();
+        js_to_fixed(
+            amounts.map(|(name, count)| *count as f64 * self.event_price_of(state, name).unwrap_or(0.0)).sum(),
+            6,
+        )
     }
 
-    /// The price used for limits: the real one on the platform, 1 locally.
+    /// The price used for limits: the one of the pricing info, or for an unknown event, 1 locally
+    /// (so that the budget can be reached in development) and none on the platform.
     fn event_price_of(&self, state: &State, event_name: &str) -> Option<f64> {
-        if self.configuration.is_at_home { state.prices.get(event_name).map(|p| p.price) } else { Some(1.0) }
+        state.prices.get(event_name).map(|p| p.price).or((!self.configuration.is_at_home).then_some(1.0))
     }
 
     fn max_charges_by_price_of(&self, state: &State, price: f64) -> f64 {
@@ -937,7 +980,7 @@ mod tests {
     async fn a_charge_of_nothing_changes_nothing_and_keeps_no_key() {
         let manager = manager(10.0, &[(DEFAULT_DATASET_ITEM_EVENT, 1.0)], &[]);
         // A synthetic event, which is counted without an API call.
-        manager.init(&crawlee::core::MemoryStorageBackend::new()).await.unwrap();
+        manager.init(&crawlee::Services::in_memory()).await.unwrap();
         assert_eq!(manager.charge(ChargeOptions::new(DEFAULT_DATASET_ITEM_EVENT, 2)).await.unwrap().charged_count, 2);
         let keyed = |count: u64| ChargeOptions {
             idempotency_key: Some("k".to_owned()),
@@ -975,7 +1018,7 @@ mod tests {
     #[tokio::test]
     async fn a_charge_repeated_under_its_idempotency_key_counts_once() {
         let manager = manager(10.0, &[("page", 1.0), ("apify-default-dataset-item", 0.5)], &[]);
-        manager.init(&crawlee::core::MemoryStorageBackend::new()).await.unwrap();
+        manager.init(&crawlee::Services::in_memory()).await.unwrap();
         let keyed = |event: &str, count: u64, key: &str| ChargeOptions {
             idempotency_key: Some(key.to_owned()),
             ..ChargeOptions::new(event, count)
@@ -995,7 +1038,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_idempotency_key_is_forgotten_after_three_minutes() {
         let manager = manager(10.0, &[(DEFAULT_DATASET_ITEM_EVENT, 0.5)], &[]);
-        manager.init(&crawlee::core::MemoryStorageBackend::new()).await.unwrap();
+        manager.init(&crawlee::Services::in_memory()).await.unwrap();
         let keyed = || ChargeOptions {
             idempotency_key: Some("k".to_owned()),
             ..ChargeOptions::new(DEFAULT_DATASET_ITEM_EVENT, 1)
@@ -1013,7 +1056,7 @@ mod tests {
     #[tokio::test]
     async fn budget_limits_and_restored_counts() {
         let manager = manager(10.0, &[("page", 1.0), ("apify-default-dataset-item", 0.5)], &[("page", 3)]);
-        manager.init(&crawlee::core::MemoryStorageBackend::new()).await.unwrap();
+        manager.init(&crawlee::Services::in_memory()).await.unwrap();
         assert!(manager.is_pay_per_event());
         assert_eq!(manager.charged_event_count("page"), 3);
         assert_eq!(manager.max_event_charge_count_within_limit("page"), Some(7));
@@ -1034,9 +1077,20 @@ mod tests {
     }
 
     /// An initialized manager of a run whose items cost 0.5 USD, out of a budget of 5.
+    /// Locally, the limits use the prices of the pricing info; only unknown events cost 1 (JS #900).
+    #[tokio::test]
+    async fn local_limits_use_the_known_prices() {
+        let manager = manager(5.0, &[("page", 0.5)], &[]);
+        let configuration = Configuration { is_at_home: false, ..(*manager.configuration).clone() };
+        let manager = ChargingManager::new(Arc::new(configuration), manager.client.clone());
+        manager.init(&crawlee::Services::in_memory()).await.unwrap();
+        assert_eq!(manager.max_event_charge_count_within_limit("page"), Some(10));
+        assert_eq!(manager.max_event_charge_count_within_limit("unknown"), Some(5));
+    }
+
     async fn item_manager() -> Arc<ChargingManager> {
         let manager = Arc::new(manager(5.0, &[(DEFAULT_DATASET_ITEM_EVENT, 0.5)], &[]));
-        manager.init(&crawlee::core::MemoryStorageBackend::new()).await.unwrap();
+        manager.init(&crawlee::Services::in_memory()).await.unwrap();
         manager
     }
 

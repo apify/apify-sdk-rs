@@ -540,7 +540,7 @@ impl Actor {
         };
         let charging = async {
             let started = Instant::now();
-            state.charging.init(state.storage.as_ref()).await?;
+            state.charging.init(&state.services).await?;
             tracing::debug!("Initialized charging in {} ms", started.elapsed().as_millis());
             Ok::<_, InitError>(())
         };
@@ -673,6 +673,8 @@ impl Actor {
             events.off(id);
         }
 
+        // Saves the charged event counts one last time, so that a resurrected run continues from them.
+        state().charging.teardown().await;
         let started = Instant::now();
         events.close().await;
         tracing::debug!("Events closed in {} ms", started.elapsed().as_millis());

@@ -570,6 +570,29 @@ async fn pay_per_event_charges_stay_within_the_budget() {
     assert_eq!(charges, [json!({ "eventName": "page", "count": 1 })]);
 }
 
+/// The charged event counts are kept in the default store, as the env var only has those of the
+/// run's start: a restarted container continues from the higher ones, and the exit saves them.
+#[tokio::test]
+async fn charged_event_counts_survive_a_container_restart() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let pricing = json!({ "pricingModel": "PAY_PER_EVENT", "pricingPerEvent": { "actorChargeEvents": {
+        "page": { "eventTitle": "Page", "eventPriceUsd": 1.0 },
+        "other": { "eventTitle": "Other", "eventPriceUsd": 1.0 },
+    }}});
+    let persisted = json!({ "chargedEventCounts": { "page": 5, "other": 1 } });
+    api.put_record(DEFAULT_STORE, "APIFY_ACTOR_CHARGING_STATE", persisted.to_string().as_bytes(), "application/json");
+    let mut vars = platform_env(&api, None);
+    vars.push(("APIFY_ACTOR_PRICING_INFO", pricing.to_string()));
+    vars.push(("APIFY_CHARGED_ACTOR_EVENT_COUNTS", json!({ "page": 2, "other": 2 }).to_string()));
+    vars.push(("ACTOR_MAX_TOTAL_CHARGE_USD", "100".to_owned()));
+    assert_exit(&run_child("ppe-persisted", &vars, dir.path()).await, 0);
+
+    let (record, _) = api.record(DEFAULT_STORE, "APIFY_ACTOR_CHARGING_STATE").unwrap();
+    let record: Value = serde_json::from_slice(&record).unwrap();
+    assert_eq!(record, json!({ "chargedEventCounts": { "page": 6, "other": 2 } }));
+}
+
 #[tokio::test]
 async fn an_event_listed_more_than_once_is_charged_as_many_times_per_item() {
     let api = FakeApi::start().await;
@@ -1269,6 +1292,17 @@ fn run_scenario(scenario: String) {
                     let result = Actor::push_data_and_charge(&items[..3], "page").await?;
                     assert_eq!(result.charged_count, 0);
                     assert!(Actor::push_data_and_charge(&items[0], "apify-default-dataset-item").await.is_err());
+                    Ok(())
+                })
+                .await
+            }
+            "ppe-persisted" => {
+                Actor::main(|| async move {
+                    let charging = Actor::charging_manager();
+                    // The persisted count is higher than the env var's: an earlier container charged more.
+                    assert_eq!(charging.charged_event_count("page"), 5);
+                    assert_eq!(charging.charged_event_count("other"), 2, "only in the env var");
+                    Actor::charge(apify::charging::ChargeOptions::new("page", 1)).await?;
                     Ok(())
                 })
                 .await

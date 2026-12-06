@@ -190,81 +190,50 @@ async fn status_messages_are_logged_at_their_level_and_return_the_updated_run() 
 }
 
 #[tokio::test]
-async fn named_child_runs_are_reused_resurrected_or_replaced_after_a_restart() {
+async fn every_child_run_is_recorded_listed_after_a_restart_and_aborted_with_the_parent_on_exit() {
     let api = FakeApi::start().await;
     let dir = tempfile::tempdir().unwrap();
     let vars = platform_env(&api, None);
+    let calls = |api: &FakeApi| -> Vec<String> { api.platform_calls().into_iter().map(|(path, _, _)| path).collect() };
+
     let output = run_child("child-runs", &vars, dir.path()).await;
     assert_exit(&output, 0);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("RUNS child-1 child-2 child-3"), "{stdout}");
-    assert!(stdout.contains(r#"The run name "a" was already used for a different Actor, task or input."#), "{stdout}");
-    assert!(stdout.contains(r#"CHILD RUNS ["a", "b", "c"]"#), "{stdout}");
-    let starts = |api: &FakeApi| -> Vec<String> { api.platform_calls().into_iter().map(|(path, _, _)| path).collect() };
-    assert_eq!(starts(&api), ["/v2/actors/user~a/runs", "/v2/actor-tasks/user~b/runs", "/v2/actors/user~c/runs"]);
-
-    // After a restart: the aborted run is resurrected, the failed one replaced and the succeeded one kept.
-    api.set_run_status("child-1", "ABORTED");
-    api.set_run_status("child-2", "FAILED");
-    let output = run_child("child-runs", &vars, dir.path()).await;
-    assert_exit(&output, 0);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("RUNS child-1 child-4 child-3"), "{stdout}");
-    assert_eq!(starts(&api)[3..], ["/v2/actor-runs/child-1/resurrect", "/v2/actor-tasks/user~b/runs"]);
-    let (stored, _) = api.record(DEFAULT_STORE, "APIFY_ACTOR_CHILD_RUNS").unwrap();
-    let stored: Value = serde_json::from_slice(&stored).unwrap();
-    assert_eq!(stored["a"]["status"], "RUNNING");
-    assert_eq!(stored["b"]["runId"], "child-4");
+    assert!(stdout.contains(r#"CHILD RUNS ["child-1:false", "child-2:false", "child-3:true"]"#), "{stdout}");
     assert_eq!(
-        stored["b"]["history"],
-        json!([{ "runId": "child-2", "status": "FAILED", "startedAt": "2026-01-01T00:00:00.000Z" }])
+        calls(&api),
+        [
+            "/v2/actors/user~a/runs",
+            "/v2/actor-tasks/user~b/runs",
+            "/v2/actors/user~c/runs",
+            "/v2/actor-runs/child-3/abort"
+        ]
     );
-}
 
-/// The tracked runs of the `child-runs` scenario, after a first run of it.
-async fn started_child_runs(api: &FakeApi, dir: &Path) -> Vec<(&'static str, String)> {
-    let vars = platform_env(api, None);
-    let output = run_child("child-runs", &vars, dir).await;
-    assert_exit(&output, 0);
-    assert!(String::from_utf8_lossy(&output.stdout).contains("RUNS child-1 child-2 child-3"));
-    vars
-}
-
-#[tokio::test]
-async fn a_tracked_run_the_api_no_longer_returns_is_replaced_and_kept_as_lost() {
-    let api = FakeApi::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let vars = started_child_runs(&api, dir.path()).await;
-
-    api.remove_run("child-1");
-    api.clear_calls();
+    // After a restart, the runs recorded earlier are listed first.
     let output = run_child("child-runs", &vars, dir.path()).await;
     assert_exit(&output, 0);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("RUNS child-4 child-2 child-3"), "{stdout}");
-    // A run started moments ago may not be on every API replica yet: the 404 is retried first.
-    assert_eq!(api.count_calls("GET /v2/actor-runs/child-1"), 13);
+    assert!(stdout.contains("RUNS child-4 child-5 child-6"), "{stdout}");
+    assert!(
+        stdout.contains(
+            r#"CHILD RUNS ["child-1:false", "child-2:false", "child-3:true", "child-4:false", "child-5:false", "child-6:true"]"#
+        ),
+        "{stdout}"
+    );
     let (stored, _) = api.record(DEFAULT_STORE, "APIFY_ACTOR_CHILD_RUNS").unwrap();
     let stored: Value = serde_json::from_slice(&stored).unwrap();
-    assert_eq!(stored["a"]["runId"], "child-4");
-    assert_eq!(stored["a"]["history"][0]["runId"], "child-1");
-    assert_eq!(stored["a"]["history"][0]["status"], "LOST");
-}
-
-#[tokio::test]
-async fn a_tracked_run_still_aborting_or_timing_out_is_waited_for_and_resurrected() {
-    let api = FakeApi::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let vars = started_child_runs(&api, dir.path()).await;
-
-    api.set_run_statuses("child-1", &["ABORTING", "ABORTING", "ABORTED"]);
-    api.set_run_statuses("child-3", &["TIMING-OUT", "TIMED-OUT"]);
-    let output = run_child("child-runs", &vars, dir.path()).await;
-    assert_exit(&output, 0);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("RUNS child-1 child-2 child-3"), "{stdout}");
-    let calls: Vec<String> = api.platform_calls().into_iter().map(|(path, _, _)| path).collect();
-    assert_eq!(calls[3..], ["/v2/actor-runs/child-1/resurrect", "/v2/actor-runs/child-3/resurrect"]);
+    let keys: Vec<&String> = stored["runs"].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["run:child-1", "run:child-2", "run:child-3", "run:child-4", "run:child-5", "run:child-6"]);
+    assert_eq!(
+        stored["runs"]["run:child-6"],
+        json!({ "runId": "child-6", "status": "READY", "abortWithParent": true })
+    );
+    // Its recorded status is still active, so the earlier run is aborted again.
+    let mut aborts: Vec<String> = calls(&api)[7..].to_vec();
+    aborts.sort();
+    assert_eq!(aborts, ["/v2/actor-runs/child-3/abort", "/v2/actor-runs/child-6/abort"]);
 }
 
 #[tokio::test]
@@ -308,8 +277,8 @@ async fn child_runs_started_with_abort_with_parent_are_aborted_gracefully_with_t
     assert_eq!(aborts[0].1.get("gracefully").map(String::as_str), Some("1"));
     let (stored, _) = api.record(DEFAULT_STORE, "APIFY_ACTOR_CHILD_RUNS").unwrap();
     let stored: Value = serde_json::from_slice(&stored).unwrap();
-    assert_eq!(stored["a"]["abortWithParent"], true);
-    assert_eq!(stored["b"]["abortWithParent"], false);
+    assert_eq!(stored["runs"]["run:child-1"]["abortWithParent"], true);
+    assert_eq!(stored["runs"]["run:child-2"]["abortWithParent"], false);
 }
 
 #[tokio::test]
@@ -1158,15 +1127,15 @@ fn run_scenario(scenario: String) {
             }
             "abort-with-parent" => {
                 Actor::main(|| async move {
-                    let named = |name: &str, abort_with_parent| apify::CallOptions {
-                        run_name: Some(name.to_owned()),
+                    let options = |abort_with_parent, token: Option<&str>| apify::CallOptions {
                         abort_with_parent,
+                        token: token.map(str::to_owned),
                         ..apify::CallOptions::default()
                     };
-                    Actor::start("user/a", None::<&Value>, named("a", true)).await?;
-                    Actor::start("user/b", None::<&Value>, named("b", false)).await?;
-                    let without_name = apify::CallOptions { abort_with_parent: true, ..apify::CallOptions::default() };
-                    assert!(Actor::start("user/c", None::<&Value>, without_name).await.is_err());
+                    Actor::start("user/a", None::<&Value>, options(true, None)).await?;
+                    Actor::start("user/b", None::<&Value>, options(false, None)).await?;
+                    // The token of a run to abort later is not stored.
+                    assert!(Actor::start("user/c", None::<&Value>, options(true, Some("other"))).await.is_err());
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     Ok(())
                 })
@@ -1627,22 +1596,18 @@ fn run_scenario(scenario: String) {
             }
             "child-runs" => {
                 Actor::init(apify::InitOptions::default()).await.unwrap();
-                let named = |name: &str| apify::CallOptions {
-                    run_name: Some(name.to_owned()),
-                    ..apify::CallOptions::default()
-                };
-                let a = Actor::start("user/a", Some(&json!({ "n": 1 })), named("a")).await.unwrap();
-                let b = Actor::start_task("user/b", None::<&Value>, named("b")).await.unwrap();
-                let c = Actor::start("user/c", None::<&Value>, named("c")).await.unwrap();
+                let a = Actor::start("user/a", Some(&json!({ "n": 1 })), apify::CallOptions::default()).await.unwrap();
+                let b = Actor::start_task("user/b", None::<&Value>, apify::CallOptions::default()).await.unwrap();
+                let with_parent = apify::CallOptions { abort_with_parent: true, ..apify::CallOptions::default() };
+                let c = Actor::start("user/c", None::<&Value>, with_parent).await.unwrap();
                 println!("RUNS {} {} {}", a.id, b.id, c.id);
-                if let Err(apify::ApifyClientError::InvalidArgument(message)) =
-                    Actor::start("user/other", None::<&Value>, named("a")).await
-                {
-                    println!("REUSED {message}");
-                }
-                let mut names: Vec<String> = Actor::child_runs().into_keys().collect();
-                names.sort();
-                println!("CHILD RUNS {names:?}");
+                let listed: Vec<String> = Actor::child_runs()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|run| format!("{}:{}", run.run_id, run.abort_with_parent))
+                    .collect();
+                println!("CHILD RUNS {listed:?}");
                 Actor::exit(apify::ExitOptions::default()).await;
             }
             "listen-before-init" => {

@@ -4,19 +4,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use apify_client::clients::run::RunClient;
 use apify_client::models::{ActorRun, Webhook};
 use apify_client::{
     ActorStartOptions, ApifyClient, ApifyClientError, ApifyClientResult, RunResurrectOptions, TaskStartOptions,
 };
 use chrono::Utc;
 use crawlee::core::{AutoSavedValue, StorageResult};
-use indexmap::IndexMap;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::actor::Actor;
-use crate::child_runs::ChildRunRequest;
+use crate::child_runs::ChildRunClient;
 use crate::run_log::StreamedLog;
 
 /// The shortest run timeout `RunTimeout::Inherit` gives, as in JS.
@@ -43,21 +41,15 @@ pub struct CallOptions {
     pub start: ActorStartOptions,
     /// How long `call` waits for the run to finish; `None` waits until it does.
     pub wait: Option<Duration>,
-    /// A local name for the run, unique across the Actors and tasks this run starts. A `READY`,
-    /// `RUNNING` or `SUCCEEDED` run tracked under it is returned instead of starting a new one,
-    /// also after a migration or resurrection of this run; an aborted or timed out one is
-    /// resurrected with these options, and a failed one replaced. Reusing the name for another
-    /// Actor, task or input is an error, unless the tracked run is replaced. See
-    /// [`Actor::child_runs`].
-    pub run_name: Option<String>,
-    /// Gracefully abort the child run when this run is gracefully aborted. Requires `run_name`.
+    /// Gracefully abort the child run when this run is gracefully aborted, or when it exits through
+    /// [`Actor::exit`], [`Actor::fail`] or [`Actor::main`], whatever the exit code. A hard abort,
+    /// timeout or crash of this run leaves the child run running, and so does ending this run
+    /// without `Actor::exit`.
     ///
-    /// The latest call under the same `run_name` sets the value. Once this run is being aborted, a
-    /// call with this option fails instead of starting, resurrecting or returning a run. A hard
-    /// abort, timeout or crash of this run leaves the child run running.
-    ///
-    /// A run started with a custom `token` is aborted with that token, except for a run started
-    /// before a migration or resurrection of this run, which is aborted with the default client.
+    /// Once this run is being aborted or is exiting, a call with this option fails instead of
+    /// starting a run. A finished child run that is resurrected, e.g. with [`Actor::resurrect`],
+    /// keeps its finished status in the record and is not aborted. It cannot be combined with
+    /// `token`, since the token is not stored. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
     pub abort_with_parent: bool,
     /// Wait for memory and Actor jobs on the account, as `apify-orchestrator` does, instead of
     /// failing when the platform refuses the start for lack of them. The starts with this option
@@ -170,50 +162,34 @@ impl Actor {
         start
     }
 
-    /// Starts an Actor or a task (`kind`), or with a run name, the run tracked under it. Also
-    /// returns whether that run was resumed rather than started.
+    /// Starts an Actor or a task (`kind`) and records its run.
     async fn start_run<T: Serialize>(
         kind: &'static str,
         id: &str,
         input: Option<&T>,
         options: &CallOptions,
-    ) -> ApifyClientResult<(ActorRun, bool)> {
-        if options.abort_with_parent && options.run_name.is_none() {
-            return Err(ApifyClientError::InvalidArgument("`abort_with_parent` requires `run_name`.".to_owned()));
-        }
-        let client = Self::client_for(options.token.as_deref());
+    ) -> ApifyClientResult<ActorRun> {
+        let custom_client = options.token.as_deref().map(Self::new_client);
+        let client = custom_client.as_ref().unwrap_or(Self::client());
         let start = Self::start_options(options);
-        let client_ref = &client;
         let start_once = move |start: ActorStartOptions| async move {
             match kind {
-                "task" => client_ref.task(id).start(input, task_start_options(start)).await,
-                _ => client_ref.actor(id).start(input, start).await,
+                "task" => client.task(id).start(input, task_start_options(start)).await,
+                _ => client.actor(id).start(input, start).await,
             }
         };
-        let start_new = |start: ActorStartOptions| async move {
+        let start_new = || async move {
             if options.wait_for_capacity {
                 Self::child_run_tracker().capacity.start(|| start_once(start.clone())).await
             } else {
                 start_once(start).await
             }
         };
-        let Some(run_name) = &options.run_name else { return Ok((start_new(start).await?, false)) };
-        let request = ChildRunRequest { kind, id: id.to_owned(), input: input.map(serde_json::to_value).transpose()? };
-        let resurrect = RunResurrectOptions {
-            build: start.build.clone(),
-            memory_mbytes: start.memory_mbytes,
-            run_timeout_secs: start.run_timeout_secs,
-            max_items: start.max_items,
-            max_total_charge_usd: start.max_total_charge_usd,
-            restart_on_error: start.restart_on_error,
-        };
-        let tracker = Self::child_run_tracker();
-        tracker
-            .start_or_resume(&client, run_name, request, resurrect, options.abort_with_parent, || start_new(start))
-            .await
+        Self::child_run_tracker().start_child_run(custom_client.as_ref(), options.abort_with_parent, start_new).await
     }
 
-    /// Starts an Actor or a task and waits for its run to finish.
+    /// Starts an Actor or a task and waits for its run to finish. Like the client's `call`, but
+    /// the run is recorded before it is waited for.
     async fn call_run<T: Serialize>(
         kind: &'static str,
         id: &str,
@@ -222,16 +198,12 @@ impl Actor {
     ) -> ApifyClientResult<ActorRun> {
         let client = Self::client_for(options.token.as_deref());
         let wait = options.wait.map(|wait| wait.as_secs() as i64);
-        if kind == "task" && options.run_name.is_none() && !options.wait_for_capacity {
-            return client.task(id).call(input, task_start_options(Self::start_options(&options)), wait).await;
-        }
-        let (run, resumed) = Self::start_run(kind, id, input, &options).await?;
-        // As the JS client's `call` does for an Actor (not a task); the earlier part of a resumed
-        // run's log was redirected before this run restarted.
+        let run = Self::start_run(kind, id, input, &options).await?;
+        // As the JS SDK's `call` does for an Actor (not a task).
         let streamed_log = match (kind, options.log) {
             ("actor", RunLog::Redirect) => {
                 let token = options.token.as_deref().or(Self::configuration().token.as_deref());
-                Some(StreamedLog::start(&client, token, &run.id, !resumed).await?)
+                Some(StreamedLog::start(&client, token, &run.id, true).await?)
             }
             _ => None,
         };
@@ -240,9 +212,7 @@ impl Actor {
             streamed_log.stop().await;
         }
         let finished = finished?;
-        if let Some(run_name) = &options.run_name {
-            Self::child_run_tracker().update(run_name, &finished).await?;
-        }
+        Self::child_run_tracker().update(&finished).await?;
         Ok(finished)
     }
 
@@ -261,7 +231,7 @@ impl Actor {
         input: Option<&T>,
         options: CallOptions,
     ) -> ApifyClientResult<ActorRun> {
-        Ok(Self::start_run("actor", actor_id, input, &options).await?.0)
+        Self::start_run("actor", actor_id, input, &options).await
     }
 
     /// Runs a task, with `input` overriding the task's input, and waits for the run to finish.
@@ -280,7 +250,7 @@ impl Actor {
         input: Option<&T>,
         options: CallOptions,
     ) -> ApifyClientResult<ActorRun> {
-        Ok(Self::start_run("task", task_id, input, &options).await?.0)
+        Self::start_run("task", task_id, input, &options).await
     }
 
     /// Resurrects a finished run (`SUCCEEDED`, `FAILED`, `ABORTED` or `TIMED-OUT`): it goes back
@@ -294,13 +264,18 @@ impl Actor {
         client.run(run_id).resurrect(resurrect).await
     }
 
-    /// Clients of the child runs started with [`CallOptions::run_name`], by that name, including
-    /// the runs started before a migration or resurrection of this run. Each client is of the
-    /// current run under its name, with the token it was started with in this process. The
-    /// tracked runs, with the runs replaced under each name, are kept in the default key-value
-    /// store under `APIFY_ACTOR_CHILD_RUNS`.
-    pub fn child_runs() -> IndexMap<String, RunClient> {
-        Self::child_run_tracker().run_clients(Self::client())
+    /// A client for each child run started by [`Actor::start`], [`Actor::call`],
+    /// [`Actor::start_task`] or [`Actor::call_task`] after [`Actor::init`], in the order they were
+    /// recorded, including the runs started before a migration, reboot or resurrection of this
+    /// run.
+    ///
+    /// The child runs are recorded in the default key-value store under the
+    /// `APIFY_ACTOR_CHILD_RUNS` key. A run started with a custom `token` uses that token, except
+    /// for a run started before a migration, reboot or resurrection of this run, which uses the
+    /// default client. Fails when [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs)
+    /// is off.
+    pub async fn child_runs() -> ApifyClientResult<Vec<ChildRunClient>> {
+        Self::child_run_tracker().run_clients().await
     }
 
     /// Aborts a run. The status message goes to the aborted run.
@@ -325,6 +300,8 @@ impl Actor {
             return Ok(());
         }
         let run_id = Self::run_id()?;
+        // The target Actor would not know about a child run whose start is not recorded yet.
+        Self::child_run_tracker().wait_for_starts_in_flight().await;
         let metamorph = apify_client::RunMetamorphOptions { build: options.build, ..Default::default() };
         Self::client().run(run_id).metamorph(target_actor_id, input, metamorph).await?;
         tokio::time::sleep(options.after_sleep.unwrap_or(Self::configuration().metamorph_after_sleep)).await;

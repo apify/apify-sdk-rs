@@ -32,7 +32,7 @@ pub use crate::actor::{
     Actor, ActorListenerId, ExitOptions, InitError, InitOptions, OpenOptions, RebootOptions, StatusMessageOptions,
     exit_codes,
 };
-pub use crate::child_runs::{ChildRunInfo, TrackedChildRun};
+pub use crate::child_runs::ChildRunClient;
 pub use crate::client::{RateLimitCounter, new_client};
 pub use crate::configuration::Configuration;
 pub use crate::input::{ActorInputError, ActorInputErrorCode, Input};

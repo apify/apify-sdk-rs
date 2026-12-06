@@ -24,7 +24,7 @@ use serde_json::Value;
 use crate::charging::{
     ChargeOptions, ChargeResult, ChargingError, ChargingManager, ChargingStorageBackend, DEFAULT_DATASET_ITEM_EVENT,
 };
-use crate::child_runs::ChildRunTracker;
+use crate::child_runs::{ChildRunTracker, TrackingOptions};
 use crate::client::{RateLimitCounter, new_client};
 use crate::configuration::Configuration;
 use crate::input::{ActorInputError, ActorInputErrorCode, Input, InputSchema};
@@ -80,6 +80,19 @@ pub struct InitOptions {
     /// `None`: on the platform from the start. 30 s by default. See
     /// [`ApifyStorageBackend::spill_default_request_queue_after`].
     pub spill_request_queue_after: Option<Duration>,
+    /// Record the child runs started by [`Actor::start`], [`Actor::call`], [`Actor::start_task`]
+    /// and [`Actor::call_task`] in the default key-value store. [`Actor::child_runs`],
+    /// [`CallOptions::abort_with_parent`](crate::CallOptions::abort_with_parent) and
+    /// `max_concurrent_child_runs` need it. Tracking costs resources, so it may be worth turning
+    /// off for a run that starts many child runs. Default `true`.
+    pub track_child_runs: bool,
+    /// Mute the warning logged once this run records more than 50 child runs.
+    pub disable_excessive_child_run_warning: bool,
+    /// Maximum number of child runs that can be active (`READY`, `RUNNING`, `ABORTING` or
+    /// `TIMING-OUT`) at once. A start that would start one more waits until another one finishes,
+    /// and fails instead once this run is being aborted or is exiting. A finished child run that
+    /// is resurrected, e.g. with [`Actor::resurrect`], is not counted.
+    pub max_concurrent_child_runs: Option<usize>,
 }
 
 impl Default for InitOptions {
@@ -94,6 +107,9 @@ impl Default for InitOptions {
             graceful_shutdown_delay: Duration::ZERO,
             prefetch_records: Vec::new(),
             spill_request_queue_after: Some(crawlee::core::storage::spilling::DEFAULT_SPILL_AFTER),
+            track_child_runs: true,
+            disable_excessive_child_run_warning: false,
+            max_concurrent_child_runs: None,
         }
     }
 }
@@ -276,6 +292,9 @@ pub enum InitError {
     /// The tracked child runs could not be loaded.
     #[error(transparent)]
     ChildRuns(apify_client::ApifyClientError),
+    /// Invalid child run options.
+    #[error("{0}")]
+    ChildRunOptions(String),
 }
 
 fn flush_and_exit(code: i32) -> ! {
@@ -347,6 +366,12 @@ impl Actor {
         if Services::is_global_set() {
             return Err(InitError::ServicesAlreadySet);
         }
+        let tracking = TrackingOptions {
+            track_child_runs: options.track_child_runs,
+            disable_excessive_child_run_warning: options.disable_excessive_child_run_warning,
+            max_concurrent_child_runs: options.max_concurrent_child_runs,
+        };
+        tracking.validate().map_err(InitError::ChildRunOptions)?;
 
         let configuration = Arc::new(options.configuration.unwrap_or_else(Configuration::from_env));
         // How much the runtime runs in parallel: the CPUs Rust sees (cgroup quotas included) and
@@ -411,7 +436,8 @@ impl Actor {
         // Only one `init` gets past this: the services can be set once.
         Services::set_global(services.clone()).map_err(|_| InitError::ServicesAlreadySet)?;
 
-        let child_run_services = services.clone();
+        let child_runs = ChildRunTracker::new(services.clone(), client.clone());
+        child_runs.configure(tracking).map_err(InitError::ChildRunOptions)?;
         let push_buffer = PushBuffer::new(
             options.push_buffer_window,
             options.unbuffered_first_pushes,
@@ -432,7 +458,7 @@ impl Actor {
             websocket: Mutex::default(),
             exit_options: Mutex::default(),
             status_messages: StatusMessages::default(),
-            child_runs: ChildRunTracker::new(child_run_services),
+            child_runs,
             push_buffer,
         };
         if STATE.set(inner).is_err() {
@@ -488,9 +514,7 @@ impl Actor {
             });
         }
         // Child runs started with `abort_with_parent` are aborted with this run. Exit waits for it.
-        events.on(EventKind::Aborting, |_| async {
-            Self::child_run_tracker().abort_runs_with_parent(Self::client()).await
-        });
+        events.on(EventKind::Aborting, |_| async { Self::child_run_tracker().abort_runs_with_parent().await });
         // No start waiting for capacity goes out once this run is shutting down.
         for kind in [EventKind::Aborting, EventKind::Migrating, EventKind::Exit] {
             events.on(kind, |_| async { Self::child_run_tracker().capacity.close() });
@@ -673,6 +697,8 @@ impl Actor {
             events.off(id);
         }
 
+        Self::child_run_tracker().abort_runs_with_parent().await;
+
         // Saves the charged event counts one last time, so that a resurrected run continues from them.
         state().charging.teardown().await;
         let started = Instant::now();
@@ -727,6 +753,7 @@ impl Actor {
             flush_and_exit(options.exit_code);
         }
         state().exiting.send_replace(false);
+        Self::child_run_tracker().reset_abort().await;
     }
 
     /// [`exit`](Self::exit) with exit code 1, or the code of `options` when it is not 0.
@@ -847,6 +874,8 @@ impl Actor {
                 .actor_run_id
                 .clone()
                 .ok_or_else(|| apify_client::ApifyClientError::InvalidArgument("ACTOR_RUN_ID is not set".to_owned()))?;
+            // The new container would not know about a child run whose start is not recorded yet.
+            Self::child_run_tracker().wait_for_starts_in_flight().await;
             state().client.run(run_id).reboot().await
         }
         .await;

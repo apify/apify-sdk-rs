@@ -10,6 +10,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 
+use crate::js::number::js_string_to_number;
+
 /// Settings of an Actor run. [`crawlee`](Self::crawlee) holds the crawlee-rs settings, resolved
 /// with the SDK's aliases of the `CRAWLEE_*` variables.
 #[derive(Clone, Debug, PartialEq)]
@@ -182,16 +184,44 @@ impl<E: Fn(&str) -> Option<String>> Sources<E> {
         self.string(names, key).map_or(default, |value| parse_bool(&value))
     }
 
-    /// Unparsable numbers fall back to the default with a warning (the JS SDK throws).
-    fn number<T: std::str::FromStr>(&self, names: &[&str], key: &str) -> Option<T> {
+    /// A number as JS's `Number(text)` reads it (`1.5`, `3e5`, `0x10`). Unparsable numbers, and
+    /// ones out of the range of the setting (a port over 65535), fall back to the default with a
+    /// warning (the JS SDK throws for the first).
+    fn number<T: FromJsNumber>(&self, names: &[&str], key: &str) -> Option<T> {
         let value = self.string(names, key)?;
-        match value.trim().parse() {
-            Ok(number) => Some(number),
-            Err(_) => {
+        match T::from_js_number(js_string_to_number(&value)) {
+            Some(number) => Some(number),
+            None => {
                 tracing::warn!("Ignoring the invalid value {value:?} of the '{key}' configuration option");
                 None
             }
         }
+    }
+}
+
+/// A setting's type, from the number JS reads.
+trait FromJsNumber: Sized {
+    fn from_js_number(number: f64) -> Option<Self>;
+}
+
+impl FromJsNumber for f64 {
+    fn from_js_number(number: f64) -> Option<Self> {
+        number.is_finite().then_some(number)
+    }
+}
+
+/// Counts and milliseconds: rounded, and a negative one is 0, as in crawlee-rs.
+impl FromJsNumber for u64 {
+    fn from_js_number(number: f64) -> Option<Self> {
+        number.is_finite().then(|| number.max(0.0).round() as u64)
+    }
+}
+
+/// Ports.
+impl FromJsNumber for u16 {
+    fn from_js_number(number: f64) -> Option<Self> {
+        let number = number.round();
+        (0.0..=f64::from(u16::MAX)).contains(&number).then_some(number as u16)
     }
 }
 
@@ -203,8 +233,15 @@ impl Configuration {
 
     /// The configuration from the variables `env` returns and `file`, the text of a `crawlee.json`.
     pub fn from_sources(env: impl Fn(&str) -> Option<String>, file: Option<String>) -> Self {
-        let file_map =
-            file.as_deref().and_then(|text| serde_json::from_str::<Map<String, Value>>(text).ok()).unwrap_or_default();
+        // JSON5, with a leading byte order mark allowed, as crawlee-rs reads it (which warns when it
+        // does not parse).
+        let file_map = file
+            .as_deref()
+            .map(|text| text.strip_prefix('\u{feff}').unwrap_or(text))
+            .and_then(|text| {
+                serde_json::from_str::<Map<String, Value>>(text).ok().or_else(|| json5::from_str(text).ok())
+            })
+            .unwrap_or_default();
         let sources = Sources { env: &env, file: file_map };
 
         let aliased_env = |name: &str| {
@@ -386,6 +423,34 @@ mod tests {
         assert_eq!(config.proxy_port, 9000);
         assert!(config.test_pay_per_event);
         assert_eq!(config.input_key, "FILE_INPUT");
+    }
+
+    #[test]
+    fn crawlee_json_is_json5_with_a_byte_order_mark_as_in_crawlee() {
+        let file = "\u{feff}{ token: 'from-file', proxyPort: 9000, // a comment\n }";
+        let config = configuration(&[], Some(file));
+        assert_eq!((config.token.as_deref(), config.proxy_port), (Some("from-file"), 9000));
+    }
+
+    #[test]
+    fn numbers_are_read_as_js_number_reads_them() {
+        let config = configuration(
+            &[
+                ("APIFY_METAMORPH_AFTER_SLEEP_MILLIS", "3e5"),
+                ("APIFY_DEDICATED_CPUS", "1.5"),
+                ("APIFY_PROXY_PORT", "0x1F90"),
+                ("ACTOR_STANDBY_PORT", " 4322.0 "),
+                ("ACTOR_MAX_PAID_DATASET_ITEMS", "-1"),
+            ],
+            None,
+        );
+        assert_eq!(config.metamorph_after_sleep, Duration::from_millis(300_000));
+        assert_eq!(config.dedicated_cpus, Some(1.5));
+        assert_eq!((config.proxy_port, config.standby_port), (8080, 4322));
+        assert_eq!(config.max_paid_dataset_items, Some(0));
+        // Out of the range of a port, and not a number: the default.
+        let config = configuration(&[("APIFY_PROXY_PORT", "70000"), ("ACTOR_STANDBY_PORT", "1_000")], None);
+        assert_eq!((config.proxy_port, config.standby_port), (8000, 4321));
     }
 
     #[test]

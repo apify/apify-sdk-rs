@@ -181,14 +181,14 @@ impl State {
 }
 
 /// A charge with an idempotency key being made: a repeat under its key waits for it. Once dropped,
-/// the key is remembered, unless the charge failed. A charge cancelled is remembered, as it stays
-/// counted.
+/// the key is remembered, unless nothing was counted (the charge failed, or the budget allowed
+/// none). A charge cancelled is remembered, as it stays counted.
 struct IdempotentChargeInFlight<'a> {
     manager: &'a ChargingManager,
     key: String,
     event_name: String,
     charged_count: u64,
-    failed: bool,
+    remember: bool,
     /// Dropped after the key is remembered, which wakes the repeats waiting.
     _done: watch::Sender<()>,
 }
@@ -197,7 +197,7 @@ impl Drop for IdempotentChargeInFlight<'_> {
     fn drop(&mut self) {
         let mut state = self.manager.state.lock();
         state.idempotent_in_flight.remove(&self.key);
-        if !self.failed {
+        if self.remember {
             state.remember_idempotent_charge(std::mem::take(&mut self.key), &self.event_name, self.charged_count);
         }
     }
@@ -433,10 +433,26 @@ impl ChargingManager {
         })
     }
 
-    pub fn charged_event_count(&self, event_name: &str) -> u64 {
-        self.charged
+    /// How many `event_name` events were charged so far (`getChargedEventCount`). Fails before
+    /// [`init`](Self::init), as in JS.
+    pub fn charged_event_count(&self, event_name: &str) -> Result<u64, ChargingError> {
+        if !self.is_initialized() {
+            return Err(ChargingError::NotInitialized);
+        }
+        Ok(self
+            .charged
             .get()
-            .map_or(0, |charged| charged.current_value().charged_event_counts.get(event_name).copied().unwrap_or(0))
+            .map_or(0, |charged| charged.current_value().charged_event_counts.get(event_name).copied().unwrap_or(0)))
+    }
+
+    /// The most the run may charge, in USD; infinite when unlimited (`getMaxTotalChargeUsd`).
+    /// Fails before [`init`](Self::init), as in JS.
+    pub fn max_total_charge_usd(&self) -> Result<f64, ChargingError> {
+        let state = self.state.lock();
+        if !state.initialized {
+            return Err(ChargingError::NotInitialized);
+        }
+        Ok(state.max_total_charge_usd)
     }
 
     /// Saves the charged event counts one last time and stops saving them on events, so that a
@@ -525,7 +541,9 @@ impl ChargingManager {
                         key,
                         event_name: event_name.clone(),
                         charged_count,
-                        failed: false,
+                        // As JS, which returns before remembering the key when the budget allows
+                        // no charge.
+                        remember: charged_count > 0,
                         _done: done,
                     }
                 });
@@ -534,18 +552,21 @@ impl ChargingManager {
             // A repeat waits for the charge under its key, to go by what that charge did.
             let _ = in_flight_done.changed().await;
         };
-        if charged_count > 0
-            && let Err(err) = self.send_charge(&event_name, charged_count, idempotency_key.clone(), request_id).await
-        {
-            // Counted only once made, so that a failed charge retried under its key is counted once.
-            self.add_charged(&mut self.state.lock(), &event_name, -(charged_count as i64));
-            if let Some(in_flight) = &mut in_flight {
-                in_flight.failed = true;
+        if charged_count > 0 {
+            if let Err(err) =
+                self.send_charge(&event_name, charged_count, idempotency_key.clone(), request_id.clone()).await
+            {
+                // Counted only once made, so that a failed charge retried under its key is counted once.
+                self.add_charged(&mut self.state.lock(), &event_name, -(charged_count as i64));
+                if let Some(in_flight) = &mut in_flight {
+                    in_flight.remember = false;
+                }
+                return Err(err);
             }
-            return Err(err);
+            // Remembered once made. A failure to log it leaves it counted and remembered, as in JS.
+            drop(in_flight);
+            self.log_charge(&event_name, charged_count, idempotency_key, request_id).await?;
         }
-        // Remembered once made.
-        drop(in_flight);
         if charged_count < count && charged_count > 0 {
             let subject = if count == 1 { "instance" } else { "instances" };
             tracing::info!(
@@ -675,9 +696,14 @@ impl ChargingManager {
             *counts.entry(event).or_default() += items_count as u64;
         }
         for (index, (event, count)) in counts.iter().enumerate() {
-            if let Err(err) = self.send_charge(event, *count, None, None).await {
+            // A charge made stays counted when its log entry fails, as in JS.
+            let result = match self.send_charge(event, *count, None, None).await {
+                Err(err) => Err((err, index)),
+                Ok(()) => self.log_charge(event, *count, None, None).await.map_err(|err| (err, index + 1)),
+            };
+            if let Err((err, not_made)) = result {
                 let mut state = self.state.lock();
-                for (event, count) in counts.iter().skip(index) {
+                for (event, count) in counts.iter().skip(not_made) {
                     self.add_charged(&mut state, event, -(*count as i64));
                 }
                 return Err(err);
@@ -698,8 +724,8 @@ impl ChargingManager {
         ITEMS_RESERVED.scope((), store).await
     }
 
-    /// Sends a charge counted already: to the platform (unless synthetic, charged by the platform
-    /// itself), and to the local charging log.
+    /// Sends a charge counted already to the platform, unless synthetic (charged by the platform
+    /// itself).
     async fn send_charge(
         &self,
         event_name: &str,
@@ -707,50 +733,58 @@ impl ChargingManager {
         idempotency_key: Option<String>,
         request_id: Option<String>,
     ) -> Result<(), ChargingError> {
-        let (known, title, price) = {
+        if !self.configuration.is_at_home || event_name.starts_with("apify-") {
+            // Synthetic events are charged by the platform itself, from the dataset writes.
+            return Ok(());
+        }
+        if !self.state.lock().prices.contains_key(event_name) {
+            tracing::warn!("Attempting to charge for an unknown event '{event_name}'");
+            return Ok(());
+        }
+        let run_id = self.configuration.actor_run_id.clone().unwrap_or_default();
+        let charge = RunChargeOptions {
+            event_name: event_name.to_owned(),
+            count: Some(count as i64),
+            idempotency_key,
+            request_id,
+        };
+        self.client.run(run_id).charge(charge).await?;
+        Ok(())
+    }
+
+    /// Writes a charge made to the local charging log, if there is one.
+    async fn log_charge(
+        &self,
+        event_name: &str,
+        count: u64,
+        idempotency_key: Option<String>,
+        request_id: Option<String>,
+    ) -> Result<(), ChargingError> {
+        let Some(dataset) = self.log_dataset.get() else { return Ok(()) };
+        let (title, price) = {
             let state = self.state.lock();
             match state.prices.get(event_name) {
-                Some(pricing) => (true, pricing.title.clone(), pricing.price),
-                None => (
-                    false,
-                    format!("Unknown event '{event_name}'"),
-                    if self.configuration.is_at_home { 0.0 } else { 1.0 },
-                ),
+                Some(pricing) => (pricing.title.clone(), pricing.price),
+                None => {
+                    (format!("Unknown event '{event_name}'"), if self.configuration.is_at_home { 0.0 } else { 1.0 })
+                }
             }
         };
-        if self.configuration.is_at_home {
-            if event_name.starts_with("apify-") {
-                // Synthetic events are charged by the platform itself, from the dataset writes.
-            } else if known {
-                let run_id = self.configuration.actor_run_id.clone().unwrap_or_default();
-                let charge = RunChargeOptions {
-                    event_name: event_name.to_owned(),
-                    count: Some(count as i64),
-                    idempotency_key: idempotency_key.clone(),
-                    request_id: request_id.clone(),
-                };
-                self.client.run(run_id).charge(charge).await?;
-            } else {
-                tracing::warn!("Attempting to charge for an unknown event '{event_name}'");
-            }
+        let mut entry = serde_json::json!({
+            "eventName": event_name,
+            "eventTitle": title,
+            "eventPriceUsd": price,
+            "chargedCount": count,
+        });
+        if let Some(key) = idempotency_key {
+            entry["idempotencyKey"] = Value::String(key);
         }
-        if let Some(dataset) = self.log_dataset.get() {
-            let mut entry = serde_json::json!({
-                "eventName": event_name,
-                "eventTitle": title,
-                "eventPriceUsd": price,
-                "chargedCount": count,
-            });
-            if let Some(key) = idempotency_key {
-                entry["idempotencyKey"] = Value::String(key);
-            }
-            if let Some(request_id) = request_id {
-                entry["requestId"] = Value::String(request_id);
-            }
-            entry["timestamp"] = Value::String(crawlee::core::now_iso());
-            // Not rolled back with a storage transaction, as the charge is not.
-            crawlee::core::with_direct_storage_access(dataset.push_data(&entry)).await?;
+        if let Some(request_id) = request_id {
+            entry["requestId"] = Value::String(request_id);
         }
+        entry["timestamp"] = Value::String(crawlee::core::now_iso());
+        // Not rolled back with a storage transaction, as the charge is not.
+        crawlee::core::with_direct_storage_access(dataset.push_data(&entry)).await?;
         Ok(())
     }
 
@@ -793,9 +827,14 @@ impl ChargingManager {
         state.prices.keys().map(|name| (name.clone(), limit(self.max_event_charge_count_of(state, name)))).collect()
     }
 
-    /// How many more `event_name` events the budget allows; `None` is no limit.
-    pub fn max_event_charge_count_within_limit(&self, event_name: &str) -> Option<u64> {
-        limit(self.max_event_charge_count_of(&self.state.lock(), event_name))
+    /// How many more `event_name` events the budget allows; `None` is no limit. Fails before
+    /// [`init`](Self::init), as in JS.
+    pub fn max_event_charge_count_within_limit(&self, event_name: &str) -> Result<Option<u64>, ChargingError> {
+        let state = self.state.lock();
+        if !state.initialized {
+            return Err(ChargingError::NotInitialized);
+        }
+        Ok(limit(self.max_event_charge_count_of(&state, event_name)))
     }
 
     pub fn is_event_charge_limit_reached(&self, event_name: &str) -> bool {
@@ -807,10 +846,20 @@ impl ChargingManager {
     }
 
     /// How many of `items_count` items can be pushed within the budget, each charged as
-    /// `event_name` (if set) plus the default dataset item event (if `is_default_dataset`).
-    pub fn push_data_limit(&self, items_count: usize, event_name: Option<&str>, is_default_dataset: bool) -> usize {
+    /// `event_name` (if set) plus the default dataset item event (if `is_default_dataset`). Fails
+    /// before [`init`](Self::init), as in JS.
+    pub fn push_data_limit(
+        &self,
+        items_count: usize,
+        event_name: Option<&str>,
+        is_default_dataset: bool,
+    ) -> Result<usize, ChargingError> {
         let events: Vec<&str> = event_name.into_iter().collect();
-        self.push_data_limit_of(&self.state.lock(), items_count, &events, is_default_dataset)
+        let state = self.state.lock();
+        if !state.initialized {
+            return Err(ChargingError::NotInitialized);
+        }
+        Ok(self.push_data_limit_of(&state, items_count, &events, is_default_dataset))
     }
 
     fn push_data_limit_of(
@@ -989,10 +1038,37 @@ mod tests {
         let nothing = manager.charge(keyed(0)).await.unwrap();
         assert_eq!(nothing.charged_count, 0);
         assert!(!nothing.event_charge_limit_reached);
-        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT), 2);
+        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT).unwrap(), 2);
         // The key of a charge of nothing is not remembered: a charge under it is made.
         assert_eq!(manager.charge(keyed(1)).await.unwrap().charged_count, 1);
-        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT), 3);
+        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT).unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_key_of_a_charge_the_budget_allows_none_of_is_not_remembered() {
+        // Strictly over the budget already: nothing more is charged.
+        let manager = manager(1.0, &[(DEFAULT_DATASET_ITEM_EVENT, 1.0)], &[(DEFAULT_DATASET_ITEM_EVENT, 2)]);
+        manager.init(&crawlee::Services::in_memory()).await.unwrap();
+        let keyed = ChargeOptions {
+            idempotency_key: Some("k".to_owned()),
+            ..ChargeOptions::new(DEFAULT_DATASET_ITEM_EVENT, 1)
+        };
+        let result = manager.charge(keyed).await.unwrap();
+        assert_eq!((result.charged_count, result.event_charge_limit_reached), (0, true));
+        assert!(manager.state.lock().idempotent_charge("k").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_counts_and_limits_fail_before_init() {
+        let manager = manager(10.0, &[("page", 1.0)], &[]);
+        assert!(matches!(manager.charged_event_count("page"), Err(ChargingError::NotInitialized)));
+        assert!(matches!(manager.max_total_charge_usd(), Err(ChargingError::NotInitialized)));
+        assert!(matches!(manager.max_event_charge_count_within_limit("page"), Err(ChargingError::NotInitialized)));
+        assert!(matches!(manager.push_data_limit(1, None, true), Err(ChargingError::NotInitialized)));
+        assert!(!manager.is_event_charge_limit_reached("page"), "not pay-per-event yet, as in JS");
+        manager.init(&crawlee::Services::in_memory()).await.unwrap();
+        assert_eq!(manager.max_total_charge_usd().unwrap(), 10.0);
+        assert_eq!(manager.charged_event_count("page").unwrap(), 0);
     }
 
     #[test]
@@ -1027,10 +1103,10 @@ mod tests {
         assert_eq!(manager.charge(keyed(item, 2, "k")).await.unwrap().charged_count, 2);
         let repeated = manager.charge(keyed(item, 2, "k")).await.unwrap();
         assert_eq!(repeated.charged_count, 2, "the count of the original charge");
-        assert_eq!(manager.charged_event_count(item), 2);
+        assert_eq!(manager.charged_event_count(item).unwrap(), 2);
         // The key alone decides: another event under it is not charged.
         assert_eq!(manager.charge(keyed("page", 1, "k")).await.unwrap().charged_count, 0);
-        assert_eq!(manager.charged_event_count("page"), 0);
+        assert_eq!(manager.charged_event_count("page").unwrap(), 0);
         assert_eq!(manager.charge(keyed(item, 1, "other")).await.unwrap().charged_count, 1);
         assert!(matches!(manager.charge(keyed(item, 1, " ")).await, Err(ChargingError::Invalid(_))));
     }
@@ -1047,10 +1123,10 @@ mod tests {
         manager.charge(keyed()).await.unwrap();
         tokio::time::advance(IDEMPOTENCY_KEY_TTL - Duration::from_secs(1)).await;
         manager.charge(keyed()).await.unwrap();
-        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT), 1, "a repeat within the TTL");
+        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT).unwrap(), 1, "a repeat within the TTL");
         tokio::time::advance(Duration::from_secs(1)).await;
         manager.charge(keyed()).await.unwrap();
-        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT), 2, "charged again once expired");
+        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT).unwrap(), 2, "charged again once expired");
     }
 
     #[tokio::test]
@@ -1058,22 +1134,26 @@ mod tests {
         let manager = manager(10.0, &[("page", 1.0), ("apify-default-dataset-item", 0.5)], &[("page", 3)]);
         manager.init(&crawlee::Services::in_memory()).await.unwrap();
         assert!(manager.is_pay_per_event());
-        assert_eq!(manager.charged_event_count("page"), 3);
-        assert_eq!(manager.max_event_charge_count_within_limit("page"), Some(7));
-        assert_eq!(manager.max_event_charge_count_within_limit("unknown"), None, "unpriced events are unlimited");
+        assert_eq!(manager.charged_event_count("page").unwrap(), 3);
+        assert_eq!(manager.max_event_charge_count_within_limit("page").unwrap(), Some(7));
+        assert_eq!(
+            manager.max_event_charge_count_within_limit("unknown").unwrap(),
+            None,
+            "unpriced events are unlimited"
+        );
         // An item costs 1 + 0.5; 7 USD are left.
-        assert_eq!(manager.push_data_limit(10, Some("page"), true), 4);
-        assert_eq!(manager.push_data_limit(3, Some("page"), true), 3);
+        assert_eq!(manager.push_data_limit(10, Some("page"), true).unwrap(), 4);
+        assert_eq!(manager.push_data_limit(3, Some("page"), true).unwrap(), 3);
 
         // Charges above the budget are cut, plus one to make the platform stop the run.
         let result = manager.charge(ChargeOptions::new("apify-default-dataset-item", 20)).await.unwrap();
         assert_eq!(result.charged_count, 15);
         assert!(result.event_charge_limit_reached);
-        assert_eq!(manager.max_event_charge_count_within_limit("page"), Some(0));
+        assert_eq!(manager.max_event_charge_count_within_limit("page").unwrap(), Some(0));
         let result = manager.charge(ChargeOptions::new("apify-default-dataset-item", 1)).await.unwrap();
         assert_eq!(result.charged_count, 0, "strictly over the budget: nothing more");
         assert!(result.event_charge_limit_reached);
-        assert_eq!(manager.push_data_limit(5, None, true), 0);
+        assert_eq!(manager.push_data_limit(5, None, true).unwrap(), 0);
     }
 
     /// An initialized manager of a run whose items cost 0.5 USD, out of a budget of 5.
@@ -1084,8 +1164,8 @@ mod tests {
         let configuration = Configuration { is_at_home: false, ..(*manager.configuration).clone() };
         let manager = ChargingManager::new(Arc::new(configuration), manager.client.clone());
         manager.init(&crawlee::Services::in_memory()).await.unwrap();
-        assert_eq!(manager.max_event_charge_count_within_limit("page"), Some(10));
-        assert_eq!(manager.max_event_charge_count_within_limit("unknown"), Some(5));
+        assert_eq!(manager.max_event_charge_count_within_limit("page").unwrap(), Some(10));
+        assert_eq!(manager.max_event_charge_count_within_limit("unknown").unwrap(), Some(5));
     }
 
     async fn item_manager() -> Arc<ChargingManager> {
@@ -1115,18 +1195,18 @@ mod tests {
         let stored = async || dataset.export::<Value>(&Default::default()).await.unwrap().len();
 
         dataset.push_data(&items(4)).await.unwrap();
-        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT), 4);
-        assert_eq!(manager.max_event_charge_count_within_limit(DEFAULT_DATASET_ITEM_EVENT), Some(6));
+        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT).unwrap(), 4);
+        assert_eq!(manager.max_event_charge_count_within_limit(DEFAULT_DATASET_ITEM_EVENT).unwrap(), Some(6));
         // Cut to the 6 the budget has left.
         dataset.push_data(&items(10)).await.unwrap();
-        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT), 10);
+        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT).unwrap(), 10);
         assert_eq!(stored().await, 10);
         // The budget spent: one more, so that the platform stops the run, then none.
         dataset.push_data(&items(3)).await.unwrap();
         assert_eq!(stored().await, 11);
         dataset.push_data(&items(3)).await.unwrap();
         assert_eq!(stored().await, 11, "dropped");
-        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT), 11);
+        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT).unwrap(), 11);
     }
 
     /// A dataset that fails to store anything.
@@ -1162,8 +1242,8 @@ mod tests {
         let items = items(3).iter().map(|item| serde_json::value::to_raw_value(item).unwrap()).collect();
 
         assert!(dataset.push_data(items).await.is_err());
-        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT), 0);
-        assert_eq!(manager.max_event_charge_count_within_limit(DEFAULT_DATASET_ITEM_EVENT), Some(10));
+        assert_eq!(manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT).unwrap(), 0);
+        assert_eq!(manager.max_event_charge_count_within_limit(DEFAULT_DATASET_ITEM_EVENT).unwrap(), Some(10));
     }
 
     #[tokio::test]
@@ -1171,9 +1251,9 @@ mod tests {
         let manager = item_manager().await;
         let storage = charged_storage(&manager);
         let charged = async |id: StorageIdentifier| {
-            let before = manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT);
+            let before = manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT).unwrap();
             Dataset::open(&storage, &id).await.unwrap().push_data(&items(1)).await.unwrap();
-            manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT) > before
+            manager.charged_event_count(DEFAULT_DATASET_ITEM_EVENT).unwrap() > before
         };
 
         assert!(charged(StorageIdentifier::Default).await);

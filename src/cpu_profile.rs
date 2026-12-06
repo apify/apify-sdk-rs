@@ -59,12 +59,14 @@ struct Profiler {
 /// The running profile, saved by [`save`] at the end of the run.
 static PROFILE: parking_lot::Mutex<Option<Profiler>> = parking_lot::Mutex::new(None);
 
-/// Starts profiling when `PROFILE_CPU` is set (to anything but `0` or `false`), to cover the whole
+/// Starts profiling when `PROFILE_CPU` is set (to anything but `0` or `false`, in any case), to cover the whole
 /// run from its start. Call it before the runtime starts its threads (see [`warm_up`]).
 /// `actor_crate` is the Actor's own crate (`env!("CARGO_PKG_NAME")`), whose samples the log
 /// counts apart.
 pub fn start_from_env(actor_crate: &str) {
-    let enabled = std::env::var("PROFILE_CPU").is_ok_and(|value| !matches!(value.as_str(), "" | "0" | "false"));
+    // As every other boolean setting: `FALSE` is false too.
+    let enabled =
+        std::env::var("PROFILE_CPU").is_ok_and(|value| !value.is_empty() && crate::configuration::parse_bool(&value));
     if enabled {
         start(actor_crate);
     }

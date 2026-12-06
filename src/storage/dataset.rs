@@ -128,8 +128,9 @@ impl DatasetBackend for ApifyDataset {
             total: list.total.max(0) as usize,
             count: list.count.max(0) as usize,
             offset: list.offset.max(0) as usize,
-            limit: options.limit,
-            desc: options.desc,
+            // What the API answers, as JS: no limit asked is the API's own (999999999999).
+            limit: Some(list.limit.max(0) as usize),
+            desc: list.desc,
             items: list.items,
         })
     }

@@ -1302,7 +1302,10 @@ fn run_scenario(scenario: String) {
                     let result = Actor::charge(apify::charging::ChargeOptions::new("page", 1)).await?;
                     assert_eq!(result.charged_count, 1, "one over the budget, so that the platform stops the run");
                     let result = Actor::push_data_and_charge(&items[..3], "page").await?;
-                    assert_eq!(result.charged_count, 0);
+                    assert_eq!((result.charged_count, result.event_charge_limit_reached), (0, true));
+                    // Nothing to push: the limit is not what stopped it, as in JS.
+                    let result = Actor::push_data_and_charge(&[] as &[Value], "page").await?;
+                    assert_eq!((result.charged_count, result.event_charge_limit_reached), (0, false));
                     assert!(Actor::push_data_and_charge(&items[0], "apify-default-dataset-item").await.is_err());
                     Ok(())
                 })
@@ -1312,8 +1315,8 @@ fn run_scenario(scenario: String) {
                 Actor::main(|| async move {
                     let charging = Actor::charging_manager();
                     // The persisted count is higher than the env var's: an earlier container charged more.
-                    assert_eq!(charging.charged_event_count("page"), 5);
-                    assert_eq!(charging.charged_event_count("other"), 2, "only in the env var");
+                    assert_eq!(charging.charged_event_count("page").unwrap(), 5);
+                    assert_eq!(charging.charged_event_count("other").unwrap(), 2, "only in the env var");
                     Actor::charge(apify::charging::ChargeOptions::new("page", 1)).await?;
                     Ok(())
                 })
@@ -1337,7 +1340,7 @@ fn run_scenario(scenario: String) {
                     assert!(push.charge_result().event_charge_limit_reached);
                     assert_eq!(push.await?.charge.charged_count, 1);
                     let charging = Actor::charging_manager();
-                    assert_eq!(charging.charged_event_count("comment"), 9);
+                    assert_eq!(charging.charged_event_count("comment").unwrap(), 9);
                     Ok(())
                 })
                 .await
@@ -1365,14 +1368,14 @@ fn run_scenario(scenario: String) {
                     let charging = Actor::charging_manager();
                     let items = [json!({ "n": 1 }), json!({ "n": 2 })];
                     assert!(Actor::push_data_and_charge(&items, "page").await.is_err(), "the store is refused");
-                    assert_eq!(charging.charged_event_count("page"), 0);
-                    assert_eq!(charging.charged_event_count("apify-default-dataset-item"), 0);
+                    assert_eq!(charging.charged_event_count("page").unwrap(), 0);
+                    assert_eq!(charging.charged_event_count("apify-default-dataset-item").unwrap(), 0);
                     let page = apify::PushOptions { charge_events: vec!["page".to_owned()], ..Default::default() };
                     let result = Actor::push_data_with(&items, &page).await;
                     assert!(matches!(result, Err(apify::PushError::Charge(_))), "the charge is refused: {result:?}");
                     // Only the charges made are counted: the item event, not the refused one.
-                    assert_eq!(charging.charged_event_count("page"), 0);
-                    assert_eq!(charging.charged_event_count("apify-default-dataset-item"), 2);
+                    assert_eq!(charging.charged_event_count("page").unwrap(), 0);
+                    assert_eq!(charging.charged_event_count("apify-default-dataset-item").unwrap(), 2);
                     Ok(())
                 })
                 .await
@@ -1410,7 +1413,7 @@ fn run_scenario(scenario: String) {
             "ppe-datasets" => {
                 Actor::main(|| async move {
                     use crawlee::StorageIdentifier;
-                    let charged = || Actor::charging_manager().charged_event_count("apify-default-dataset-item");
+                    let charged = || Actor::charging_manager().charged_event_count("apify-default-dataset-item").unwrap();
                     let open = |id| Actor::open_dataset(id, apify::OpenOptions::default());
                     open(&StorageIdentifier::Default).await?.push_data(&[json!({ "n": 1 }), json!({ "n": 2 })]).await?;
                     assert_eq!(charged(), 2);
@@ -1486,8 +1489,8 @@ fn run_scenario(scenario: String) {
                         assert_eq!(push.await?.charge.charged_count, count);
                     }
                     let charging = Actor::charging_manager();
-                    assert_eq!(charging.charged_event_count("page"), 4);
-                    assert_eq!(charging.charged_event_count("apify-default-dataset-item"), 4);
+                    assert_eq!(charging.charged_event_count("page").unwrap(), 4);
+                    assert_eq!(charging.charged_event_count("apify-default-dataset-item").unwrap(), 4);
                     Ok(())
                 })
                 .await

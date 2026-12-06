@@ -52,6 +52,16 @@ async fn dataset_items_are_pushed_in_order() {
 }
 
 #[tokio::test]
+async fn a_page_of_items_reports_the_limit_and_order_of_the_api() {
+    let api = FakeApi::start().await;
+    let dataset = services(&api).open_dataset(&StorageIdentifier::Default).await.unwrap();
+    dataset.push_data(&[json!({ "n": 0 }), json!({ "n": 1 })]).await.unwrap();
+    let page = dataset.backend().get_data(Default::default()).await.unwrap();
+    // No limit asked: the API's own, as JS reports it.
+    assert_eq!((page.limit, page.desc, page.items.len()), (Some(u32::MAX as usize), false, 2));
+}
+
+#[tokio::test]
 async fn key_value_store_records_keep_their_bytes_and_content_type() {
     let api = FakeApi::start().await;
     let store = services(&api).open_key_value_store(&StorageIdentifier::Default).await.unwrap();

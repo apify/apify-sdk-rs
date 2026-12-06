@@ -717,6 +717,11 @@ impl Actor {
         state().charging.teardown().await;
         let started = Instant::now();
         events.close().await;
+        // No platform event is relayed past this point: an `aborting` or `migrating` arriving
+        // mid-exit must not run their listeners (JS closes the socket with the events).
+        if let Some(websocket) = state().websocket.lock().take() {
+            websocket.abort();
+        }
         tracing::debug!("Events closed in {} ms", started.elapsed().as_millis());
         *state().exit_options.lock() = Some(options.clone());
         events.emit(Event::Exit(options.to_event_options()));
@@ -759,10 +764,6 @@ impl Actor {
                 options.timeout.as_secs()
             );
         }
-        if let Some(websocket) = state().websocket.lock().take() {
-            websocket.abort();
-        }
-
         if options.exit {
             flush_and_exit(options.exit_code);
         }
@@ -1088,12 +1089,15 @@ impl Actor {
         let mut items = serialize_items(data)?;
         let is_default_dataset = state().platform_storage.is_some();
         let limit = charging.reserve_items(items.len(), &events, is_default_dataset);
-        let reached = !items.is_empty() && limit < items.len()
-            || if events.is_empty() {
-                charging.is_event_charge_limit_reached(DEFAULT_DATASET_ITEM_EVENT)
-            } else {
-                events.iter().any(|event| charging.is_event_charge_limit_reached(event))
-            };
+        // As JS: without events, whether the item event is out of budget; with events, whether
+        // some items were but none could be stored, else whether one of the events is out of budget.
+        let reached = if events.is_empty() {
+            charging.is_event_charge_limit_reached(DEFAULT_DATASET_ITEM_EVENT)
+        } else if limit == 0 {
+            !items.is_empty()
+        } else {
+            events.iter().any(|event| charging.is_event_charge_limit_reached(event))
+        };
         items.truncate(limit);
         let charge = ChargeResult {
             event_charge_limit_reached: charging.is_pay_per_event() && reached,

@@ -155,6 +155,7 @@ dependencies = [
  "fancy-regex",
  "futures-util",
  "indexmap",
+ "json5",
  "lru",
  "md-5",
  "parking_lot",

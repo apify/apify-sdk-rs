@@ -40,5 +40,68 @@
         2
       ]
     }
+  },
+  {
+    "value": "{ a: 1, /* note */ b: [2,], }",
+    "contentType": "application/json",
+    "expected": {
+      "value": {
+        "a": 1,
+        "b": [
+          2
+        ]
+      }
+    }
+  },
+  {
+    "value": "// note\n{ \"a\": 1 }",
+    "contentType": "application/octet-stream",
+    "expected": {
+      "value": {
+        "a": 1
+      }
+    }
+  },
+  {
+    "value": "{\"a\":1}",
+    "contentType": "application/ld+json",
+    "expected": {
+      "binary": "{\"a\":1}"
+    }
+  },
+  {
+    "value": "<a>1</a>",
+    "contentType": "application/xml",
+    "expected": {
+      "value": "<a>1</a>"
+    }
+  },
+  {
+    "value": "café",
+    "contentType": "text/plain; charset=latin1",
+    "expected": {
+      "value": "cafÃ©"
+    }
+  },
+  {
+    "value": "hello",
+    "contentType": "text/plain; charset=koi8-r",
+    "expected": {
+      "binary": "hello"
+    }
+  },
+  {
+    "value": "{\"a\":1}",
+    "contentType": null,
+    "expected": {
+      "binary": "{\"a\":1}"
+    }
+  },
+  {
+    "value": "{\"a\":1}",
+    "contentType": "not a type",
+    "expected": {
+      "binary": "{\"a\":1}"
+    }
   }
 ]

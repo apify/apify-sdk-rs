@@ -261,6 +261,15 @@ const inputCases: [string, string | null][] = [
     ['not json', 'application/octet-stream'],
     ['hello', 'text/plain'],
     ['[1,2]', 'APPLICATION/JSON'],
+    // JSON5, as a hand-written local INPUT.json may be.
+    ['{ a: 1, /* note */ b: [2,], }', 'application/json'],
+    ['// note\n{ "a": 1 }', 'application/octet-stream'],
+    ['{"a":1}', 'application/ld+json'],
+    ['<a>1</a>', 'application/xml'],
+    ['caf\u00e9', 'text/plain; charset=latin1'],
+    ['hello', 'text/plain; charset=koi8-r'],
+    ['{"a":1}', null],
+    ['{"a":1}', 'not a type'],
 ];
 write(
     'input_values',

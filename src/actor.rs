@@ -27,7 +27,7 @@ use crate::charging::{
 use crate::child_runs::{ChildRunTracker, TrackingOptions};
 use crate::client::{RateLimitCounter, new_client};
 use crate::configuration::Configuration;
-use crate::input::{ActorInputError, ActorInputErrorCode, Input, InputSchema};
+use crate::input::{ActorInputError, ActorInputErrorCode, GetInputError, Input, InputSchema};
 use crate::push::{PushError, PushOptions, PushResult};
 use crate::push_buffer::{BufferedPush, PushBuffer};
 use crate::schema_validation::{Entry, Rejected, charge_of_stored, store_validated};
@@ -197,7 +197,9 @@ struct Inner {
     configuration: Arc<Configuration>,
     client: ApifyClient,
     storage: Arc<dyn StorageBackend>,
-    smart: Option<Arc<SmartStorageBackend>>,
+    /// The SDK's own storage backend, which `force_cloud` storages are opened through even with a
+    /// storage of the Actor's own.
+    smart: Arc<SmartStorageBackend>,
     /// The platform storages, when the Actor uses them (not with a storage of its own).
     platform_storage: Option<Arc<ApifyStorageBackend>>,
     charging: Arc<ChargingManager>,
@@ -390,40 +392,40 @@ impl Actor {
 
         let client = new_client(&configuration, None, RateLimitCounter::default());
         let charging = Arc::new(ChargingManager::new(configuration.clone(), client.clone()));
-        let (storage, smart, platform_storage): (Arc<dyn StorageBackend>, _, _) = match options.storage {
-            Some(storage) => (storage, None, None),
-            None => {
-                let cloud = ApifyStorageBackend::new(configuration.clone())
-                    .request_queue_access(options.request_queue_access)
-                    .spill_default_request_queue_after(options.spill_request_queue_after);
-                // What every run reads first, read while the run connects to the platform: the
-                // default storages' metadata (which opening them reads), the input, the child runs
-                // and the records asked for (those the store's listing finds), and whether the
-                // default request queue holds requests already (a resumed run).
-                if configuration.is_at_home && !configuration.default_key_value_store_id.is_empty() {
-                    let keys = [configuration.input_key.as_str(), crate::child_runs::CHILD_RUNS_KVS_KEY];
-                    let keys = keys.into_iter().chain(options.prefetch_records.iter().map(String::as_str));
-                    cloud.prefetch_key_value_store(&configuration.default_key_value_store_id, keys);
-                }
-                cloud.check_default_request_queue();
-                if configuration.is_at_home && !configuration.default_dataset_id.is_empty() {
-                    cloud.prefetch_dataset(&configuration.default_dataset_id);
-                }
-                let platform_storage = Arc::new(cloud);
-                let cloud: Arc<dyn StorageBackend> = platform_storage.clone();
-                let local = SmartStorageBackend::local_backend(&configuration);
-                // The default datasets charge for their items under pay-per-event pricing.
-                let charged = |inner| -> Arc<dyn StorageBackend> {
-                    Arc::new(ChargingStorageBackend {
-                        inner,
-                        charging: charging.clone(),
-                        default_dataset_id: configuration.default_dataset_id.clone(),
-                    })
-                };
-                let (cloud, local) = (charged(cloud), charged(local));
-                let smart = Arc::new(SmartStorageBackend::new(configuration.clone(), cloud, local));
-                (smart.clone(), Some(smart), Some(platform_storage))
+        let cloud = ApifyStorageBackend::new(configuration.clone())
+            .request_queue_access(options.request_queue_access)
+            .spill_default_request_queue_after(options.spill_request_queue_after);
+        // What every run reads first, read while the run connects to the platform: the default
+        // storages' metadata (which opening them reads), the input, the child runs and the records
+        // asked for (those the store's listing finds), and whether the default request queue holds
+        // requests already (a resumed run). Not with a storage of the Actor's own, which only
+        // `force_cloud` storages bypass.
+        if options.storage.is_none() {
+            if configuration.is_at_home && !configuration.default_key_value_store_id.is_empty() {
+                let keys = [configuration.input_key.as_str(), crate::child_runs::CHILD_RUNS_KVS_KEY];
+                let keys = keys.into_iter().chain(options.prefetch_records.iter().map(String::as_str));
+                cloud.prefetch_key_value_store(&configuration.default_key_value_store_id, keys);
             }
+            cloud.check_default_request_queue();
+            if configuration.is_at_home && !configuration.default_dataset_id.is_empty() {
+                cloud.prefetch_dataset(&configuration.default_dataset_id);
+            }
+        }
+        let platform_storage = Arc::new(cloud);
+        let local = SmartStorageBackend::local_backend(&configuration);
+        // The default datasets charge for their items under pay-per-event pricing.
+        let charged = |inner| -> Arc<dyn StorageBackend> {
+            Arc::new(ChargingStorageBackend {
+                inner,
+                charging: charging.clone(),
+                default_dataset_id: configuration.default_dataset_id.clone(),
+            })
+        };
+        let platform: Arc<dyn StorageBackend> = platform_storage.clone();
+        let smart = Arc::new(SmartStorageBackend::new(configuration.clone(), charged(platform), charged(local)));
+        let (storage, platform_storage): (Arc<dyn StorageBackend>, _) = match options.storage {
+            Some(storage) => (storage, None),
+            None => (smart.clone(), Some(platform_storage)),
         };
 
         // On the platform, system info comes from the platform events; locally it is measured.
@@ -575,7 +577,7 @@ impl Actor {
         }
         child_runs?;
         charging?;
-        if state.charging.is_pay_per_event() && !state.charging.is_multi_tenant() && state.smart.is_none() {
+        if state.charging.is_pay_per_event() && !state.charging.is_multi_tenant() && state.platform_storage.is_none() {
             tracing::warn!(
                 "Items pushed to the default dataset will not be charged for, because this run does not use Apify \
                  storage - the platform only counts items it stores itself."
@@ -888,17 +890,17 @@ impl Actor {
         Ok(())
     }
 
-    /// The services storages are opened through: those of the run, or, for `force_cloud` off the
-    /// platform, the same over the cloud storage. Either way, a storage opened twice is one
+    /// The services storages are opened through: those of the run, or, for `force_cloud`, the same
+    /// over the cloud storage (also with a storage of the Actor's own, as in JS). Either way, a storage opened twice is one
     /// instance, shared with the crawlers (`StorageInstanceManager` in JS).
     fn services_for(options: OpenOptions) -> crawlee::core::StorageResult<std::borrow::Cow<'static, Services>> {
         let services = &state().services;
-        match &state().smart {
-            Some(smart) if options.force_cloud && !state().configuration.is_at_home => {
-                Ok(std::borrow::Cow::Owned(services.with_parts(None, Some(smart.suitable(true)?.clone()))))
-            }
-            _ => Ok(std::borrow::Cow::Borrowed(services)),
+        // With the SDK's own storage on the platform, the run's services are already over the cloud.
+        let own_cloud = state().platform_storage.is_some() && state().configuration.is_at_home;
+        if !options.force_cloud || own_cloud {
+            return Ok(std::borrow::Cow::Borrowed(services));
         }
+        Ok(std::borrow::Cow::Owned(services.with_parts(None, Some(state().smart.suitable(true)?.clone()))))
     }
 
     /// Opens a dataset of the run, the default one with [`StorageIdentifier::Default`].
@@ -1072,7 +1074,7 @@ impl Actor {
             return Err(ChargingError::PushInMultiTenantRun);
         }
         let mut items = serialize_items(data)?;
-        let is_default_dataset = state().smart.is_some();
+        let is_default_dataset = state().platform_storage.is_some();
         let limit = charging.reserve_items(items.len(), &events, is_default_dataset);
         let reached = !items.is_empty() && limit < items.len()
             || if events.is_empty() {
@@ -1153,19 +1155,12 @@ impl Actor {
     /// key-value store's directory (in-memory) also gets the file `apify run` writes there. Input
     /// found in more than one place is an error. Google Sheets sharing links in `requestsFromUrl`
     /// entries are replaced with the links of their CSV exports.
-    pub async fn get_input_raw() -> Result<Input, ActorInputError> {
+    pub async fn get_input_raw() -> Result<Input, GetInputError> {
         let configuration = &state().configuration;
         let key = &configuration.input_key;
         let source = format!("the \"{key}\" record of the default key-value store");
-        let store = state()
-            .services
-            .open_key_value_store(&StorageIdentifier::Default)
-            .await
-            .map_err(|err| ActorInputError::new(ActorInputErrorCode::NotFound, err.to_string()).caused_by(err))?;
-        let record = store
-            .get_record(key)
-            .await
-            .map_err(|err| ActorInputError::new(ActorInputErrorCode::NotFound, err.to_string()).caused_by(err))?;
+        let store = state().services.open_key_value_store(&StorageIdentifier::Default).await?;
+        let record = store.get_record(key).await?;
         let local = !configuration.is_at_home;
         // Not a conflict check: under the file system backend, the record is the store directory's file.
         let store_input = match record {
@@ -1192,7 +1187,8 @@ impl Actor {
                     "Found the input both in the default key-value store and in a \"{key}\" or \"{key}.json\" file \
                      in the working directory. Keep only one of them."
                 ),
-            ));
+            )
+            .into());
         }
         let Some(input) = store_input.or(working_directory_input) else {
             let mut locations = vec![source];
@@ -1204,7 +1200,8 @@ impl Actor {
             return Err(ActorInputError::new(
                 ActorInputErrorCode::NotFound,
                 format!("Input does not exist. Expected {}.", locations.join(" or ")),
-            ));
+            )
+            .into());
         };
         let input = Self::decrypt_secrets(input)?;
         Ok(Self::fix_google_sheets_urls(Self::with_schema_defaults(input)))
@@ -1247,18 +1244,19 @@ impl Actor {
 
     /// The input of the run as `T`, from JSON (see [`get_input_raw`](Self::get_input_raw)).
     /// Locally, missing top-level fields get their defaults from the Actor's input schema.
-    pub async fn get_input<T: DeserializeOwned>() -> Result<T, ActorInputError> {
+    pub async fn get_input<T: DeserializeOwned>() -> Result<T, GetInputError> {
         let input = Self::get_input_raw().await?;
         let json = input
             .into_json()
             .ok_or_else(|| ActorInputError::new(ActorInputErrorCode::ParseFailed, "The input is binary, not JSON."))?;
-        serde_json::from_value(json).map_err(|err| {
+        let value = serde_json::from_value(json).map_err(|err| {
             ActorInputError::new(
                 ActorInputErrorCode::ParseFailed,
                 format!("The input does not match the expected type: {err}"),
             )
             .caused_by(err)
-        })
+        })?;
+        Ok(value)
     }
 
     /// The platform applies the defaults itself.

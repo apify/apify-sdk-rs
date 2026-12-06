@@ -38,6 +38,29 @@ impl ActorInputError {
     }
 }
 
+/// Why [`Actor::get_input`](crate::Actor::get_input) failed: an input problem, or, passed through
+/// as is (as JS does), a failure to read the storage or a file.
+///
+/// ```no_run
+/// # use apify::{Actor, ActorInputErrorCode, GetInputError};
+/// # async fn run() -> Result<(), GetInputError> {
+/// let input: serde_json::Value = match Actor::get_input().await {
+///     Err(GetInputError::Input(err)) if err.code == ActorInputErrorCode::NotFound => serde_json::json!({}),
+///     input => input?,
+/// };
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, thiserror::Error)]
+pub enum GetInputError {
+    #[error(transparent)]
+    Input(#[from] ActorInputError),
+    #[error(transparent)]
+    Storage(#[from] crawlee::core::StorageError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
 /// The input as it was stored.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
@@ -83,7 +106,7 @@ pub(crate) async fn read_input_file(
     directory: &Path,
     label: &str,
     input_key: &str,
-) -> Result<Option<Input>, ActorInputError> {
+) -> Result<Option<Input>, GetInputError> {
     let candidates = [(input_key.to_owned(), BINARY_CONTENT_TYPE), (format!("{input_key}.json"), JSON_CONTENT_TYPE)];
     let mut found = Vec::new();
     for (filename, content_type) in candidates {
@@ -97,13 +120,13 @@ pub(crate) async fn read_input_file(
         return Err(ActorInputError::new(
             ActorInputErrorCode::MultipleFiles,
             format!("Found multiple input files in the {label}: {}. Keep only one of them.", names.join(", ")),
-        ));
+        )
+        .into());
     }
     let Some((filename, content_type, path)) = found.pop() else { return Ok(None) };
-    let value = tokio::fs::read(&path).await.map_err(|err| {
-        ActorInputError::new(ActorInputErrorCode::NotFound, format!("Failed to read {}", path.display())).caused_by(err)
-    })?;
-    parse_input(Bytes::from(value), Some(content_type), &format!("the \"{filename}\" file in the {label}")).map(Some)
+    let value = tokio::fs::read(&path).await?;
+    let source = format!("the \"{filename}\" file in the {label}");
+    Ok(Some(parse_input(Bytes::from(value), Some(content_type), &source)?))
 }
 
 /// Where the input schema is looked for when `.actor/actor.json` does not say.
@@ -210,7 +233,9 @@ mod tests {
         );
 
         std::fs::write(dir.path().join("INPUT"), "x").unwrap();
-        let err = read_input_file(dir.path(), "working directory", "INPUT").await.unwrap_err();
+        let Err(GetInputError::Input(err)) = read_input_file(dir.path(), "working directory", "INPUT").await else {
+            panic!("an input error")
+        };
         assert_eq!(err.code, ActorInputErrorCode::MultipleFiles);
         assert_eq!(
             err.to_string(),

@@ -35,7 +35,7 @@ pub use crate::actor::{
 pub use crate::child_runs::ChildRunClient;
 pub use crate::client::{RateLimitCounter, new_client};
 pub use crate::configuration::Configuration;
-pub use crate::input::{ActorInputError, ActorInputErrorCode, Input};
+pub use crate::input::{ActorInputError, ActorInputErrorCode, GetInputError, Input};
 pub use crate::platform::{
     AbortOptions, CallOptions, MetamorphOptions, ResurrectOptions, RunLog, RunTimeout, WebhookOptions,
 };

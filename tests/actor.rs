@@ -236,6 +236,31 @@ async fn every_child_run_is_recorded_listed_after_a_restart_and_aborted_with_the
     assert_eq!(aborts, ["/v2/actor-runs/child-3/abort", "/v2/actor-runs/child-6/abort"]);
 }
 
+/// A failure to read the input record is passed through, not reported as a missing input.
+#[tokio::test]
+async fn a_failure_to_read_the_input_is_not_a_missing_input() {
+    use axum::http::StatusCode;
+    let api = FakeApi::start().await;
+    api.put_record(DEFAULT_STORE, "INPUT", br#"{"a": 1}"#, "application/json");
+    api.fail_next(&format!("GET /v2/key-value-stores/{DEFAULT_STORE}/records/INPUT"), 100, StatusCode::BAD_REQUEST);
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("input-error-kind", &platform_env(&api, None), dir.path()).await;
+    assert_exit(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("STORAGE ERROR"), "{stdout}");
+}
+
+/// The SDK opens `force_cloud` storages through its own backend, also when `init` got a storage
+/// of the Actor's own.
+#[tokio::test]
+async fn force_cloud_storages_bypass_a_custom_storage() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("force-cloud-custom-storage", &platform_env(&api, None), dir.path()).await;
+    assert_exit(&output, 0);
+    assert_eq!(api.dataset_items(DEFAULT_DATASET), [json!({ "where": "cloud" })]);
+}
+
 #[tokio::test]
 async fn the_actor_panics_before_init() {
     let dir = tempfile::tempdir().unwrap();
@@ -1611,6 +1636,23 @@ fn run_scenario(scenario: String) {
                     .map(|run| format!("{}:{}", run.run_id, run.abort_with_parent))
                     .collect();
                 println!("CHILD RUNS {listed:?}");
+                Actor::exit(apify::ExitOptions::default()).await;
+            }
+            "force-cloud-custom-storage" => {
+                let storage = Arc::new(crawlee::core::MemoryStorageBackend::new());
+                Actor::init(apify::InitOptions { storage: Some(storage), ..apify::InitOptions::default() }).await.unwrap();
+                Actor::push_data(&json!({ "where": "memory" })).await.unwrap();
+                let cloud = apify::OpenOptions { force_cloud: true, ..apify::OpenOptions::default() };
+                let dataset = Actor::open_dataset(&crawlee::StorageIdentifier::Default, cloud).await.unwrap();
+                dataset.push_data(&json!({ "where": "cloud" })).await.unwrap();
+                Actor::exit(apify::ExitOptions::default()).await;
+            }
+            "input-error-kind" => {
+                Actor::init(apify::InitOptions::default()).await.unwrap();
+                match Actor::get_input::<Value>().await {
+                    Err(apify::GetInputError::Storage(err)) => println!("STORAGE ERROR {err}"),
+                    other => println!("OTHER {other:?}"),
+                }
                 Actor::exit(apify::ExitOptions::default()).await;
             }
             "listen-before-init" => {

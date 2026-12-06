@@ -469,6 +469,7 @@ async fn the_platform_api() {
     vars.push(("ACTOR_TIMEOUT_AT", (chrono::Utc::now() + chrono::Duration::seconds(100)).to_rfc3339()));
     let log = "2026-01-01T00:00:00.000Z Hello from the child\n  with a second line\n2026-01-01T00:00:01.000Z Done";
     api.set_run_log("child-1", log);
+    api.set_run_log("child-2", "2026-01-01T00:00:00.000Z Hello from the task");
     let output = run_child("platform", &vars, dir.path()).await;
     assert_exit(&output, 0);
     // The log of a called run is redirected into this run's log.
@@ -477,6 +478,8 @@ async fn the_platform_api() {
     {
         assert!(stdout.contains(&format!("hello-world runId:child-1 -> {line}")), "{stdout}");
     }
+    // And so is the log of a called task (JS #908).
+    assert!(stdout.contains("runId:child-2 -> 2026-01-01T00:00:00.000Z Hello from the task"), "{stdout}");
 
     let calls = api.platform_calls();
     let paths: Vec<&str> = calls.iter().map(|(path, _, _)| path.as_str()).collect();

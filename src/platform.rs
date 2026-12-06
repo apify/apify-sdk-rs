@@ -57,11 +57,11 @@ pub struct CallOptions {
     /// during which none of them goes. Once this run is aborting, migrating or exiting, they fail
     /// instead.
     pub wait_for_capacity: bool,
-    /// Where `call` puts the log of the Actor run it started.
+    /// Where `call` and `call_task` put the log of the run they started.
     pub log: RunLog,
 }
 
-/// Where [`Actor::call`] puts the log of the run it started.
+/// Where [`Actor::call`] and [`Actor::call_task`] put the log of the run they started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RunLog {
     /// Into this run's log while the run is waited for, each message prefixed with the name of the
@@ -199,13 +199,21 @@ impl Actor {
         let client = Self::client_for(options.token.as_deref());
         let wait = options.wait.map(|wait| wait.as_secs() as i64);
         let run = Self::start_run(kind, id, input, &options).await?;
-        // As the JS SDK's `call` does for an Actor (not a task).
-        let streamed_log = match (kind, options.log) {
-            ("actor", RunLog::Redirect) => {
+        let streamed_log = match options.log {
+            RunLog::Redirect => {
                 let token = options.token.as_deref().or(Self::configuration().token.as_deref());
-                Some(StreamedLog::start(&client, token, &run.id, true).await?)
+                match StreamedLog::start(&client, token, &run.id, None).await {
+                    Ok(streamed_log) => Some(streamed_log),
+                    Err(err) => {
+                        tracing::warn!(
+                            "Waiting for run {} without log redirection, which could not be set up: {err}",
+                            run.id
+                        );
+                        None
+                    }
+                }
             }
-            _ => None,
+            RunLog::Off => None,
         };
         let finished = client.run(run.id).wait_for_finish(wait).await;
         if let Some(streamed_log) = streamed_log {

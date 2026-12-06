@@ -194,12 +194,12 @@ pub(crate) struct StreamedLog {
 
 impl StreamedLog {
     /// Starts redirecting the log of `run_id`, prefixed with the name of its Actor and the run id.
-    /// Unless `from_start`, the messages logged before now are skipped.
+    /// With `since`, the messages logged before it are skipped (`since` of `getStreamedLog` in JS).
     pub(crate) async fn start(
         client: &ApifyClient,
         token: Option<&str>,
         run_id: &str,
-        from_start: bool,
+        since: Option<DateTime<Utc>>,
     ) -> ApifyClientResult<StreamedLog> {
         let run = client.run(run_id).get().await?;
         let actor_name = match run.as_ref().and_then(|run| run.act_id.clone()) {
@@ -212,7 +212,7 @@ impl StreamedLog {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        let redirect = Redirect { prefix: format!("{name} -> "), since: (!from_start).then(Utc::now) };
+        let redirect = Redirect { prefix: format!("{name} -> "), since };
         let source = Source {
             http: reqwest::Client::new(),
             url: format!("{}/actor-runs/{run_id}/log", client.api_base_url()),

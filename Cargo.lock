@@ -629,7 +629,7 @@ dependencies = [
 [[package]]
 name = "crawlee"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fstorage-info-extra#855b8f247c08dbc60a140252bacee1799a0748af"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#14c84f00a822e3ce1d1c05881e63c8135e68ad3c"
 dependencies = [
  "crawlee-basic",
  "crawlee-core",
@@ -642,7 +642,7 @@ dependencies = [
 [[package]]
 name = "crawlee-basic"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fstorage-info-extra#855b8f247c08dbc60a140252bacee1799a0748af"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#14c84f00a822e3ce1d1c05881e63c8135e68ad3c"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -674,7 +674,7 @@ dependencies = [
 [[package]]
 name = "crawlee-core"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fstorage-info-extra#855b8f247c08dbc60a140252bacee1799a0748af"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#14c84f00a822e3ce1d1c05881e63c8135e68ad3c"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -705,7 +705,7 @@ dependencies = [
 [[package]]
 name = "crawlee-http"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fstorage-info-extra#855b8f247c08dbc60a140252bacee1799a0748af"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#14c84f00a822e3ce1d1c05881e63c8135e68ad3c"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -737,7 +737,7 @@ dependencies = [
 [[package]]
 name = "crawlee-http-client"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fstorage-info-extra#855b8f247c08dbc60a140252bacee1799a0748af"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#14c84f00a822e3ce1d1c05881e63c8135e68ad3c"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -778,7 +778,7 @@ dependencies = [
 [[package]]
 name = "crawlee-utils"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fstorage-info-extra#855b8f247c08dbc60a140252bacee1799a0748af"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#14c84f00a822e3ce1d1c05881e63c8135e68ad3c"
 dependencies = [
  "chrono",
  "fancy-regex",

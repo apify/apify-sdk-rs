@@ -196,7 +196,9 @@ impl ChildRunTracker {
 
     async fn persist(&self, runs: &IndexMap<String, TrackedChildRun>) -> ApifyClientResult<()> {
         let store = self.services.open_key_value_store(&StorageIdentifier::Default).await.map_err(storage_error)?;
-        store.set_value(CHILD_RUNS_KVS_KEY, runs).await.map_err(storage_error)
+        crawlee::core::with_direct_storage_access(store.set_value(CHILD_RUNS_KVS_KEY, runs))
+            .await
+            .map_err(storage_error)
     }
 
     async fn get(&self, run_name: &str) -> ApifyClientResult<Option<TrackedChildRun>> {

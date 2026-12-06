@@ -622,7 +622,9 @@ impl ChargingManager {
         }
     }
 
-    /// Sends the charges reserved by [`reserve_items`](Self::reserve_items).
+    /// Sends the charges reserved by [`reserve_items`](Self::reserve_items). When one fails, its
+    /// reservation and those of the events not sent yet are taken back, as JS counts a charge only
+    /// once it was made.
     pub(crate) async fn send_item_charges(
         &self,
         events: &[&str],
@@ -637,14 +639,22 @@ impl ChargingManager {
         for event in Self::item_events(events, is_default_dataset) {
             *counts.entry(event).or_default() += items_count as u64;
         }
-        for (event, count) in counts {
-            self.send_charge(event, count, None, None).await?;
+        for (index, (event, count)) in counts.iter().enumerate() {
+            if let Err(err) = self.send_charge(event, *count, None, None).await {
+                let mut state = self.state.lock();
+                for (event, count) in counts.iter().skip(index) {
+                    self.add_charged(&mut state, event, -(*count as i64));
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
 
+    /// The events charged for each item: the default dataset item event first, as JS charges it
+    /// when the items are stored and the named events after.
     fn item_events<'a>(events: &'a [&'a str], is_default_dataset: bool) -> impl Iterator<Item = &'a str> {
-        events.iter().copied().chain(is_default_dataset.then_some(DEFAULT_DATASET_ITEM_EVENT))
+        is_default_dataset.then_some(DEFAULT_DATASET_ITEM_EVENT).into_iter().chain(events.iter().copied())
     }
 
     /// Stores items with `store`, whose charges were reserved already: the default dataset does
@@ -703,7 +713,8 @@ impl ChargingManager {
                 entry["requestId"] = Value::String(request_id);
             }
             entry["timestamp"] = Value::String(crawlee::core::now_iso());
-            dataset.push_data(&entry).await?;
+            // Not rolled back with a storage transaction, as the charge is not.
+            crawlee::core::with_direct_storage_access(dataset.push_data(&entry)).await?;
         }
         Ok(())
     }

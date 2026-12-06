@@ -51,6 +51,16 @@ pub(crate) fn unsupported(message: &str) -> StorageError {
     StorageError::Backend(message.into())
 }
 
+/// The fields of a platform storage resource besides those of crawlee-rs's metadata (`named`), as
+/// JS's backends return the whole resource (`hadMultipleClients`, `stats`, ...).
+pub(crate) fn resource_extra<T: serde::Serialize>(resource: &T, named: &[&str]) -> Map<String, Value> {
+    let Ok(Value::Object(mut fields)) = serde_json::to_value(resource) else { return Default::default() };
+    for key in ["id", "name", "createdAt", "modifiedAt", "accessedAt"].iter().chain(named) {
+        fields.remove(*key);
+    }
+    fields
+}
+
 /// A timestamp the API left out; storages always have them, so this is only a fallback.
 pub(crate) fn date(value: Option<DateTime<Utc>>) -> DateTime<Utc> {
     value.unwrap_or_else(Utc::now)

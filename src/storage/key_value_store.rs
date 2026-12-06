@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::prefetch::Prefetched;
-use super::{DropHook, backend_error, date, extra_date, unsupported};
+use super::{DropHook, backend_error, date, extra_date, resource_extra, unsupported};
 
 /// Content type of records stored without one.
 const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
@@ -110,6 +110,7 @@ async fn get_metadata(client: &KeyValueStoreClient) -> StorageResult<KeyValueSto
         created_at: date(store.created_at),
         modified_at: date(store.modified_at),
         accessed_at: extra_date(&store.extra, "accessedAt"),
+        extra: resource_extra(&store, &[]),
         id: store.id,
         name: store.name,
     })

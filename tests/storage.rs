@@ -62,6 +62,16 @@ async fn a_page_of_items_reports_the_limit_and_order_of_the_api() {
 }
 
 #[tokio::test]
+async fn storage_metadata_carries_the_whole_platform_resource() {
+    let api = FakeApi::start().await;
+    let queue = services(&api).open_request_queue(&StorageIdentifier::Default).await.unwrap();
+    let info = queue.get_info().await.unwrap();
+    assert_eq!((info.extra["userId"].as_str(), info.extra["stats"]["readCount"].as_u64()), (Some("user"), Some(1)));
+    assert_eq!(info.extra["hadMultipleClients"], false);
+    assert!(!info.extra.contains_key("totalRequestCount"), "the named fields are not repeated");
+}
+
+#[tokio::test]
 async fn key_value_store_records_keep_their_bytes_and_content_type() {
     let api = FakeApi::start().await;
     let store = services(&api).open_key_value_store(&StorageIdentifier::Default).await.unwrap();

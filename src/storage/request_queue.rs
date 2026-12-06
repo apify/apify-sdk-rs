@@ -21,7 +21,7 @@ use crawlee::core::storage::backend::{
 };
 use parking_lot::Mutex;
 
-use super::{DropHook, backend_error, date, extra_date, extra_u64, unsupported};
+use super::{DropHook, backend_error, date, extra_date, extra_u64, resource_extra, unsupported};
 
 /// How a request queue on the platform is consumed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -128,6 +128,7 @@ pub(super) async fn queue_metadata(
         created_at: date(queue.created_at),
         modified_at: date(queue.modified_at),
         accessed_at: extra_date(&queue.extra, "accessedAt"),
+        extra: resource_extra(&queue, &["totalRequestCount", "handledRequestCount", "pendingRequestCount"]),
         total_request_count: (queue.total_request_count.unwrap_or(0).max(0) as u64).max(estimated_total),
         handled_request_count: extra_u64(&queue.extra, "handledRequestCount").max(estimated_handled),
         pending_request_count: extra_u64(&queue.extra, "pendingRequestCount"),

@@ -13,7 +13,7 @@ use serde_json::value::RawValue;
 use std::sync::Arc;
 
 use super::prefetch::Prefetched;
-use super::{DropHook, backend_error, date, extra_date, unsupported};
+use super::{DropHook, backend_error, date, extra_date, resource_extra, unsupported};
 
 /// The API rejects payloads over 9 MB (`MAX_PAYLOAD_SIZE_BYTES` in `@apify/consts`).
 const MAX_PAYLOAD_SIZE_BYTES: usize = 9_437_184;
@@ -40,6 +40,7 @@ pub(crate) async fn get_metadata(client: &DatasetClient) -> StorageResult<Datase
         created_at: date(dataset.created_at),
         modified_at: date(dataset.modified_at),
         accessed_at: extra_date(&dataset.extra, "accessedAt"),
+        extra: resource_extra(&dataset, &["itemCount"]),
         item_count: dataset.item_count.unwrap_or(0).max(0) as u64,
         id: dataset.id,
         name: dataset.name,

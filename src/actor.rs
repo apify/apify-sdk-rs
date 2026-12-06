@@ -717,6 +717,11 @@ impl Actor {
         state().charging.teardown().await;
         let started = Instant::now();
         events.close().await;
+        // No platform event is relayed past this point: an `aborting` or `migrating` arriving
+        // mid-exit must not run their listeners (JS closes the socket with the events).
+        if let Some(websocket) = state().websocket.lock().take() {
+            websocket.abort();
+        }
         tracing::debug!("Events closed in {} ms", started.elapsed().as_millis());
         *state().exit_options.lock() = Some(options.clone());
         events.emit(Event::Exit(options.to_event_options()));
@@ -759,10 +764,6 @@ impl Actor {
                 options.timeout.as_secs()
             );
         }
-        if let Some(websocket) = state().websocket.lock().take() {
-            websocket.abort();
-        }
-
         if options.exit {
             flush_and_exit(options.exit_code);
         }

@@ -192,8 +192,9 @@ These follow from Rust's types, or keep the API idiomatic where JS's shape would
   `serde_json::Value` for anything); `get_input_raw` returns the `Input` as stored (JSON, text or
   bytes), as JS's `getInput` returns any value.
 - **Logging goes through `tracing`.** `log::init` installs a `tracing` subscriber at the level of
-  `APIFY_LOG_LEVEL`; `RUST_LOG`, when set, wins. There is no JSON log format
-  (`APIFY_LOG_FORMAT=json`).
+  `APIFY_LOG_LEVEL`; `RUST_LOG`, when set, wins. A line is the time, the level, the target and
+  the fields, as `tracing` writes them; like JS, it leaves out the spans the event is in. There is
+  no JSON log format (`APIFY_LOG_FORMAT=json`).
 - **One `CallOptions` for `call`, `start`, `call_task` and `start_task`.** JS has a type of options
   for each. There is no custom logger for a redirected run log: it goes to the `tracing` log.
 - **Arguments are checked by their types, not at run time.** JS validates the arguments of its

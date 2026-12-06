@@ -11,6 +11,11 @@
 //! [`LogOptions::buffer_startup_debug`] keeps them until the level is set: [`set_level`] at debug
 //! logs them, with the time they were made, and any other level, or
 //! [`discard_startup_debug`], drops them.
+//!
+//! A line is the time, the level, the target and the fields of the event, as `tracing`'s default
+//! format writes them, without the spans the event is in: the log of JS shows none, and
+//! crawlee-rs's spans carry their OpenTelemetry attributes, which would make a line of a request
+//! handler some 700 characters long, more than the platform shows of a line.
 
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Write as _};
@@ -21,7 +26,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
+use tracing_log::NormalizeEvent as _;
 use tracing_subscriber::filter::{EnvFilter, FilterExt as _, FilterFn, Targets};
+use tracing_subscriber::fmt::FmtContext;
+use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
+use tracing_subscriber::fmt::time::{FormatTime as _, SystemTime};
 use tracing_subscriber::layer::{Context, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -105,7 +114,12 @@ pub fn init(options: LogOptions) -> anyhow::Result<()> {
     };
     let (filter, handle) = reload::Layer::new(filter);
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_ansi(std::io::stdout().is_terminal()).with_filter(filter))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .event_format(LineFormat)
+                .with_ansi(std::io::stdout().is_terminal())
+                .with_filter(filter),
+        )
         .with(startup_debug(&crates)?)
         .try_init()?;
     let _ = LOG.set(Log { filter: handle, crates });
@@ -139,6 +153,39 @@ fn directives(level: LogLevel, crates: &[String]) -> String {
         .chain(crates.iter().map(|name| format!("{name}={}", level.directive())))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// The format of a line: [`tracing_subscriber`]'s default one without the spans.
+struct LineFormat;
+
+impl<S, N> FormatEvent<S, N> for LineFormat
+where
+    S: Subscriber + for<'span> LookupSpan<'span>,
+    N: for<'writer> FormatFields<'writer> + 'static,
+{
+    fn format_event(&self, ctx: &FmtContext<'_, S, N>, mut writer: Writer<'_>, event: &Event<'_>) -> std::fmt::Result {
+        // The events of the `log` crate, by the target and level they were logged with.
+        let normalized = event.normalized_metadata();
+        let metadata = normalized.as_ref().unwrap_or_else(|| event.metadata());
+        let level = *metadata.level();
+        let (dimmed, color, reset) = if writer.has_ansi_escapes() {
+            let color = match level {
+                Level::TRACE => "\x1b[35m",
+                Level::DEBUG => "\x1b[34m",
+                Level::INFO => "\x1b[32m",
+                Level::WARN => "\x1b[33m",
+                Level::ERROR => "\x1b[31m",
+            };
+            ("\x1b[2m", color, "\x1b[0m")
+        } else {
+            ("", "", "")
+        };
+        write!(writer, "{dimmed}")?;
+        SystemTime.format_time(&mut writer)?;
+        write!(writer, "{reset} {color}{level:>5}{reset} {dimmed}{}:{reset} ", metadata.target())?;
+        ctx.format_fields(writer.by_ref(), event)?;
+        writeln!(writer)
+    }
 }
 
 /// Whether debug lines are still kept.
@@ -220,6 +267,37 @@ mod tests {
         assert_eq!(directives(LogLevel::Debug, &crates), "info,crawlee=debug,apify=debug,my_actor=debug");
         assert_eq!(directives(LogLevel::Warning, &crates), "warn,crawlee=warn,apify=warn,my_actor=warn");
         assert!(EnvFilter::try_new(directives(LogLevel::Off, &crates)).is_ok());
+    }
+
+    #[test]
+    fn lines_leave_out_the_spans() {
+        #[derive(Clone, Default)]
+        struct Output(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let output = Output::default();
+        let writer = output.clone();
+        let layer = tracing_subscriber::fmt::layer()
+            .event_format(LineFormat)
+            .with_ansi(false)
+            .with_writer(move || writer.clone());
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            let span = tracing::info_span!("crawlee.crawler.runRequestHandler", url.full = "https://example.com");
+            let _entered = span.enter();
+            tracing::warn!(target: "my_actor", count = 3, "Scraped {} results", 10);
+        });
+        let line = String::from_utf8(output.0.lock().clone()).unwrap();
+        assert!(line.ends_with("  WARN my_actor: Scraped 10 results count=3\n"), "{line}");
+        assert!(!line.contains("crawlee.crawler") && !line.contains("example.com"), "{line}");
+        let time = line.split(' ').next().unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(time).is_ok(), "{line}");
     }
 
     #[test]

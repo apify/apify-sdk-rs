@@ -1,7 +1,7 @@
 //! URL filters of Actor inputs: globs and pseudo-URLs with request options, as the `globs` and
 //! `pseudoUrls` input fields send them (`createTransformRequestFunction` of the JS SDK).
 
-use crawlee::Request;
+use crawlee::core::RequestOptions;
 use crawlee::utils::UrlPattern;
 use crawlee::utils::js::translate_regex;
 use crawlee::utils::patterns::UrlMatcher;
@@ -45,11 +45,50 @@ pub enum PseudoUrlInput {
     },
 }
 
+/// The values of the `globs` and `pseudoUrls` input fields. As in JS, an item that is `null`, or
+/// has no string pattern (`glob` or `purl`), is skipped.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UrlPatternFilters {
+    #[serde(deserialize_with = "patterns_with_key::<_, GlobInput, GlobKey>")]
     pub globs: Vec<GlobInput>,
+    #[serde(deserialize_with = "patterns_with_key::<_, PseudoUrlInput, PurlKey>")]
     pub pseudo_urls: Vec<PseudoUrlInput>,
+}
+
+/// The key of the pattern of an item with options.
+trait PatternKey {
+    const KEY: &'static str;
+}
+
+struct GlobKey;
+impl PatternKey for GlobKey {
+    const KEY: &'static str = "glob";
+}
+
+struct PurlKey;
+impl PatternKey for PurlKey {
+    const KEY: &'static str = "purl";
+}
+
+/// The items of a pattern list, without those JS skips: `null`, and any but a string or an
+/// object whose pattern is a string. A `null` list is empty.
+fn patterns_with_key<'de, D, T, K>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+    K: PatternKey,
+{
+    let items = Option::<Vec<Value>>::deserialize(deserializer)?.unwrap_or_default();
+    items
+        .into_iter()
+        .filter(|item| match item {
+            Value::String(_) => true,
+            Value::Object(item) => item.get(K::KEY).is_some_and(Value::is_string),
+            _ => false,
+        })
+        .map(|item| serde_json::from_value(item).map_err(serde::de::Error::custom))
+        .collect()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -140,12 +179,14 @@ impl RequestTransform {
         Ok((!patterns.is_empty()).then_some(RequestTransform { patterns }))
     }
 
-    /// The request with the options of the first matching pattern, or `None` when none matches.
-    pub fn apply(&self, mut request: Request) -> Option<Request> {
+    /// The request options with the options of the first matching pattern, which replace the
+    /// request's (`userData` too, as a whole), or `None` when none matches. As in JS, the request is
+    /// made from them after: a `GET` with a payload is an error then.
+    pub fn apply(&self, mut request: RequestOptions) -> Option<RequestOptions> {
         let pattern = self.patterns.iter().find(|pattern| pattern.matcher.is_match(&request.url))?;
         let options = &pattern.options;
         if let Some(method) = &options.method {
-            request.method = method.to_ascii_uppercase();
+            request.method = Some(method.clone());
         }
         if let Some(payload) = &options.payload {
             request.payload = Some(payload.clone());
@@ -157,13 +198,14 @@ impl RequestTransform {
             request.user_data = user_data.clone();
         }
         if let Some(label) = &options.label {
-            request.set_label(label.clone());
+            request.label = Some(label.clone());
         }
         Some(request)
     }
 
-    /// For [`EnqueueLinksOptions::transform`](crawlee::EnqueueLinksOptions::transform).
-    pub fn into_fn(self) -> impl Fn(Request) -> Option<Request> + Send + Sync + 'static {
+    /// For [`EnqueueLinksOptions::transform`](crawlee::EnqueueLinksOptions::transform): `None`
+    /// skips the request.
+    pub fn into_fn(self) -> impl Fn(RequestOptions) -> Option<RequestOptions> + Send + Sync + 'static {
         move |request| self.apply(request)
     }
 }
@@ -207,14 +249,47 @@ mod tests {
         }))
         .unwrap();
         let transform = RequestTransform::new(&filters).unwrap().unwrap();
-        let blog = transform.apply(Request::new("https://a.dev/blog/post")).unwrap();
+        let apply = |url| transform.apply(RequestOptions::new(url)).map(|options| options.build().unwrap());
+        let blog = apply("https://a.dev/blog/post").unwrap();
         assert_eq!((blog.label(), blog.method.as_str()), (None, "GET"));
-        let other = transform.apply(Request::new("https://A.dev/x")).unwrap();
+        let other = apply("https://A.dev/x").unwrap();
         assert_eq!((other.label(), other.method.as_str()), (Some("OTHER"), "POST"));
-        let number = transform.apply(Request::new("https://b.dev/42")).unwrap();
+        let number = apply("https://b.dev/42").unwrap();
         assert_eq!(number.user_data["kind"], "number");
-        assert!(transform.apply(Request::new("https://c.dev/")).is_none());
+        assert!(apply("https://c.dev/").is_none());
 
         assert!(RequestTransform::new(&UrlPatternFilters::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn items_without_a_string_pattern_are_skipped() {
+        let filters: UrlPatternFilters = serde_json::from_value(serde_json::json!({
+            "globs": [null, 5, ["x"], { "glob": 5 }, { "label": "X" }, "https://a.dev/**"],
+            "pseudoUrls": null,
+        }))
+        .unwrap();
+        assert_eq!(filters.globs, [GlobInput::Glob("https://a.dev/**".to_owned())]);
+        assert!(filters.pseudo_urls.is_empty());
+        // Options of the wrong type are still an error.
+        let wrong = serde_json::json!({ "pseudoUrls": [{ "purl": "https://a.dev/", "method": 5 }] });
+        assert!(serde_json::from_value::<UrlPatternFilters>(wrong).is_err());
+    }
+
+    #[test]
+    fn a_pattern_giving_a_get_request_a_payload_fails_the_request() {
+        let filters: UrlPatternFilters =
+            serde_json::from_value(serde_json::json!({ "globs": [{ "glob": "https://a.dev/**", "payload": "x" }] }))
+                .unwrap();
+        let transform = RequestTransform::new(&filters).unwrap().unwrap();
+        let options = transform.apply(RequestOptions::new("https://a.dev/x")).unwrap();
+        assert!(options.build().is_err(), "as JS's Request throws");
+    }
+
+    #[tokio::test]
+    async fn the_transform_plugs_into_enqueue_links() {
+        let filters: UrlPatternFilters =
+            serde_json::from_value(serde_json::json!({ "globs": ["https://a.dev/**"] })).unwrap();
+        let transform = RequestTransform::new(&filters).unwrap().unwrap();
+        let _options = crawlee::EnqueueLinksOptions::new().transform(transform.into_fn());
     }
 }

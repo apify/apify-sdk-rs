@@ -1086,6 +1086,17 @@ impl Actor {
         if !events.is_empty() && charging.is_multi_tenant() {
             return Err(ChargingError::PushInMultiTenantRun);
         }
+        if !events.is_empty() {
+            let names = events.iter().map(|event| format!("'{event}'")).collect::<Vec<_>>().join(", ");
+            let plural = if events.len() > 1 { "s" } else { "" };
+            crawlee::core::reject_operation_in_transaction(
+                &format!("A push to the dataset charging the event{plural} {names}"),
+                Some(
+                    "the items are stored when the transaction commits, but the charge happens right away, so a \
+                     rolled-back request would be billed for items that were never stored.",
+                ),
+            )?;
+        }
         let mut items = serialize_items(data)?;
         let is_default_dataset = state().platform_storage.is_some();
         let limit = charging.reserve_items(items.len(), &events, is_default_dataset);

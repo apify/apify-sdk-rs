@@ -1301,6 +1301,14 @@ fn run_scenario(scenario: String) {
                     assert!(result.event_charge_limit_reached);
                     let result = Actor::charge(apify::charging::ChargeOptions::new("page", 1)).await?;
                     assert_eq!(result.charged_count, 1, "one over the budget, so that the platform stops the run");
+                    // In a request handler's transaction: the charge could not be rolled back.
+                    let in_transaction = crawlee::core::with_storage_transaction(
+                        |_| async { Ok(Actor::push_data_and_charge(&json!({ "n": 0 }), "page").await) },
+                        Default::default(),
+                    )
+                    .await?;
+                    let err = in_transaction.unwrap_err().to_string();
+                    assert!(err.contains("cannot be used inside a storage transaction"), "{err}");
                     let result = Actor::push_data_and_charge(&items[..3], "page").await?;
                     assert_eq!((result.charged_count, result.event_charge_limit_reached), (0, true));
                     // Nothing to push: the limit is not what stopped it, as in JS.

@@ -63,7 +63,8 @@ impl Queue {
         json!({
             "id": id, "name": self.name, "userId": "user", "createdAt": NOW, "modifiedAt": NOW, "accessedAt": NOW,
             "totalRequestCount": self.requests.len(), "handledRequestCount": handled,
-            "pendingRequestCount": self.requests.len() - handled,
+            "pendingRequestCount": self.requests.len() - handled, "hadMultipleClients": false,
+            "stats": { "readCount": 1 },
         })
     }
 }

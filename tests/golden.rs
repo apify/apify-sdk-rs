@@ -119,9 +119,9 @@ async fn charging() {
                 "pushDataLimit" => {
                     let items = operation["itemsCount"].as_u64().unwrap() as usize;
                     let is_default = operation["isDefaultDataset"].as_bool().unwrap();
-                    json!(manager.push_data_limit(items, event, is_default))
+                    json!(manager.push_data_limit(items, event, is_default).unwrap())
                 }
-                _ => json!(manager.max_event_charge_count_within_limit(event.unwrap())),
+                _ => json!(manager.max_event_charge_count_within_limit(event.unwrap()).unwrap()),
             };
             assert!(same(&actual, expected), "{}: {operation} gave {actual}, expected {expected}", case["name"]);
         }

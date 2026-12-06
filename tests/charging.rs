@@ -60,7 +60,7 @@ async fn a_repeat_under_a_key_in_flight_reports_what_the_charge_did() {
     // The repeat must not report the failed charge as made: it is made again under the key.
     assert_eq!(repeat.unwrap().charged_count, 2);
     assert_eq!(api.count_calls(CHARGE), 2, "the repeat was not sent");
-    assert_eq!(manager.charged_event_count("page"), 2, "what was charged in the end");
+    assert_eq!(manager.charged_event_count("page").unwrap(), 2, "what was charged in the end");
 }
 
 #[tokio::test]
@@ -74,7 +74,7 @@ async fn concurrent_charges_under_one_key_make_one_call() {
         assert_eq!(result.unwrap().charged_count, 3);
     }
     assert_eq!(api.count_calls(CHARGE), 1);
-    assert_eq!(manager.charged_event_count("page"), 3);
+    assert_eq!(manager.charged_event_count("page").unwrap(), 3);
 }
 
 #[tokio::test]
@@ -186,7 +186,7 @@ async fn a_multi_tenant_run_leaves_counting_and_deduplication_to_the_platform() 
     }
     assert_eq!(api.count_calls(CHARGE), 2);
     assert_eq!(api.charge_idempotency_keys(), [Some("shared-key".to_owned()), Some("shared-key".to_owned())]);
-    assert_eq!(manager.charged_event_count("test-event"), 0);
+    assert_eq!(manager.charged_event_count("test-event").unwrap(), 0);
     // Nothing charged is nothing sent.
     let nothing = ChargeOptions { count: 0, ..for_request("test-event", Some("request-c")) };
     assert_eq!(manager.charge(nothing).await.unwrap().charged_count, 0);

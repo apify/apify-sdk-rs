@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -331,7 +332,7 @@ impl ChildRunTracker {
     /// status, once, and makes any later start with `abort_with_parent` fail. The starts in flight
     /// are waited for, so the runs they start are aborted too. Returns after
     /// [`ABORT_WITH_PARENT_TIMEOUT`] at the latest, leaving the aborts still in progress to go on.
-    pub(crate) async fn abort_runs_with_parent(&self) {
+    pub(crate) async fn abort_runs_with_parent(self: &Arc<Self>) {
         if self.enabled() != Some(true) {
             return;
         }
@@ -340,30 +341,33 @@ impl ChildRunTracker {
         if *aborted {
             return;
         }
-        let aborts = async {
-            let starts = self.starts_in_flight.borrow().clone();
-            self.wait_for_starts(starts).await;
-            self.load().await?;
+        let starts = self.starts_in_flight.borrow().clone();
+        let tracker = self.clone();
+        // Spawned, so that it goes on after the timeout, as in JS: a start in flight then is still
+        // recorded, and its run aborted, while the process lives.
+        let aborts = tokio::spawn(async move {
+            tracker.wait_for_starts(starts).await;
+            tracker.load().await?;
             let marked: Vec<(ApifyClient, String)> = {
-                let clients = self.clients.lock();
-                let registry = self.registry.lock();
+                let clients = tracker.clients.lock();
+                let registry = tracker.registry.lock();
                 registry
                     .runs
                     .iter()
                     .filter(|(_, record)| record.abort_with_parent && is_active(&record.status))
                     .map(|(key, record)| {
-                        (clients.get(key).unwrap_or(&self.default_client).clone(), record.run_id.clone())
+                        (clients.get(key).unwrap_or(&tracker.default_client).clone(), record.run_id.clone())
                     })
                     .collect()
             };
-            // Spawned, so that an abort still in progress at the timeout goes on.
-            let aborts = marked.into_iter().map(|(client, run_id)| tokio::spawn(abort_child_run(client, run_id)));
+            let aborts = marked.into_iter().map(|(client, run_id)| abort_child_run(client, run_id));
             futures_util::future::join_all(aborts).await;
             Ok::<_, ApifyClientError>(())
-        };
+        });
         match tokio::time::timeout(ABORT_WITH_PARENT_TIMEOUT, aborts).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => tracing::warn!("{err}"),
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) => tracing::warn!("{err}"),
+            Ok(Err(err)) => tracing::warn!("Aborting the child runs with the parent failed: {err}"),
             Err(_) => tracing::warn!(
                 "Aborting the child runs with the parent timed out after {}s",
                 ABORT_WITH_PARENT_TIMEOUT.as_secs()
@@ -645,10 +649,10 @@ mod tests {
         ApifyClient::builder().base_url(url).token("t").max_retries(0).build()
     }
 
-    fn tracker_with(client: ApifyClient, options: TrackingOptions) -> ChildRunTracker {
+    fn tracker_with(client: ApifyClient, options: TrackingOptions) -> Arc<ChildRunTracker> {
         let tracker = ChildRunTracker::new(Services::new(Arc::new(crawlee::core::MemoryStorageBackend::new())), client);
         tracker.configure(options).unwrap();
-        tracker
+        Arc::new(tracker)
     }
 
     const TRACKING: TrackingOptions = TrackingOptions {
@@ -658,7 +662,7 @@ mod tests {
     };
 
     /// A tracker whose API refuses connections.
-    fn tracker() -> ChildRunTracker {
+    fn tracker() -> Arc<ChildRunTracker> {
         tracker_with(client("http://127.0.0.1:9"), TRACKING)
     }
 
@@ -818,6 +822,30 @@ mod tests {
             took >= ABORT_WITH_PARENT_TIMEOUT && took < ABORT_WITH_PARENT_TIMEOUT + Duration::from_secs(3),
             "{took:?}"
         );
+    }
+
+    /// Real time: a start still in flight when the abort gives up is recorded when it ends, and
+    /// its run aborted then, as JS leaves the abort going on.
+    #[tokio::test]
+    async fn a_start_in_flight_at_the_abort_timeout_is_still_aborted() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker = tracker_with(client(&format!("http://{}", listener.local_addr().unwrap())), TRACKING);
+        let starting = tokio::spawn({
+            let tracker = tracker.clone();
+            async move {
+                let slow = || async {
+                    tokio::time::sleep(ABORT_WITH_PARENT_TIMEOUT + Duration::from_secs(1)).await;
+                    Ok(run("r1"))
+                };
+                tracker.start_child_run(None, true, slow).await
+            }
+        });
+        let _ = tracker.starts_in_flight.subscribe().wait_for(|starts| !starts.is_empty()).await;
+        tracker.abort_runs_with_parent().await;
+        assert!(tracker.registry.lock().runs.is_empty(), "not recorded yet");
+        starting.await.unwrap().unwrap();
+        let abort = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+        assert!(abort.is_ok(), "the run is aborted once it is recorded");
     }
 
     #[tokio::test(start_paused = true)]

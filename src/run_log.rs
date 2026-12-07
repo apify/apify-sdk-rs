@@ -39,9 +39,14 @@ enum Phase {
     Aborted,
 }
 
-/// Turns log text into messages, each logged with a prefix naming the run.
+/// A function that takes each redirected message instead of this run's log.
+pub(crate) type LogFn = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Turns log text into messages, each logged with a prefix naming the run, or handed to a
+/// function.
 struct Redirect {
     prefix: String,
+    to: Option<LogFn>,
     /// Older messages are skipped (a resumed run's log was redirected before).
     since: Option<DateTime<Utc>>,
     /// The timestamp of the last redirected message, and how many redirected messages carry it.
@@ -60,6 +65,7 @@ impl Redirect {
     fn new(prefix: String, since: Option<DateTime<Utc>>) -> Self {
         Redirect {
             prefix,
+            to: None,
             since,
             last_redirected: None,
             replayed_until: None,
@@ -94,7 +100,10 @@ impl Redirect {
                 continue;
             }
             // The original level is unknown: all messages are logged at info, as in JS.
-            tracing::info!("{}{message}", self.prefix);
+            match &self.to {
+                Some(to) => to(&message),
+                None => tracing::info!("{}{message}", self.prefix),
+            }
             #[cfg(test)]
             self.logged.push(message.clone());
             if let Some(time) = time {
@@ -324,26 +333,33 @@ pub(crate) struct StreamedLog {
 }
 
 impl StreamedLog {
-    /// Starts redirecting the log of `run_id`, prefixed with the name of its Actor and the run id.
-    /// With `since`, the messages logged before it are skipped (`since` of `getStreamedLog` in JS).
+    /// Starts redirecting the log of `run_id`, prefixed with the name of its Actor and the run id,
+    /// or into `to` (a custom `toLog` in JS), which takes the messages as they are. With `since`,
+    /// the messages logged before it are skipped (`since` of `getStreamedLog` in JS).
     pub(crate) async fn start(
         client: &ApifyClient,
         token: Option<&str>,
         run_id: &str,
         since: Option<DateTime<Utc>>,
+        to: Option<LogFn>,
     ) -> ApifyClientResult<StreamedLog> {
-        let run = client.run(run_id).get().await?;
-        let actor_name = match run.as_ref().and_then(|run| run.act_id.clone()) {
-            Some(actor_id) => client.actor(actor_id).get().await?.and_then(|actor| actor.name),
-            None => None,
+        let mut redirect = match to {
+            Some(to) => Redirect { to: Some(to), ..Redirect::new(String::new(), since) },
+            None => {
+                let run = client.run(run_id).get().await?;
+                let actor_name = match run.as_ref().and_then(|run| run.act_id.clone()) {
+                    Some(actor_id) => client.actor(actor_id).get().await?.and_then(|actor| actor.name),
+                    None => None,
+                };
+                let run_id_part = format!("runId:{}", run.as_ref().map_or("", |run| run.id.as_str()));
+                let name = [actor_name.unwrap_or_default(), run_id_part]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Redirect::new(format!("{name} -> "), since)
+            }
         };
-        let run_id_part = format!("runId:{}", run.as_ref().map_or("", |run| run.id.as_str()));
-        let name = [actor_name.unwrap_or_default(), run_id_part]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut redirect = Redirect::new(format!("{name} -> "), since);
         let source = Source {
             http: reqwest::Client::new(),
             url: format!("{}/actor-runs/{run_id}/log", client.api_base_url()),
@@ -388,6 +404,17 @@ mod tests {
         let since = DateTime::parse_from_rfc3339("2026-01-01T00:00:01Z").unwrap().with_timezone(&Utc);
         let redirect = Redirect::new(String::new(), Some(since));
         assert_eq!(redirect.messages(log), ["2026-01-01T00:00:02.000Z second"]);
+    }
+
+    /// A custom destination takes each message as it is, as JS's custom `toLog` does.
+    #[test]
+    fn a_custom_destination_takes_the_messages() {
+        let taken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = taken.clone();
+        let to: LogFn = std::sync::Arc::new(move |message: &str| sink.lock().unwrap().push(message.to_owned()));
+        let mut redirect = Redirect { to: Some(to), ..Redirect::new("ignored -> ".to_owned(), None) };
+        redirect.flush(b"2026-01-01T00:00:00.000Z first\n2026-01-01T00:00:01.000Z second\n");
+        assert_eq!(*taken.lock().unwrap(), ["2026-01-01T00:00:00.000Z first", "2026-01-01T00:00:01.000Z second"]);
     }
 
     /// The messages `redirect_log` logs, from a server that answers the requests in turn.

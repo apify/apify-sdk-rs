@@ -7,6 +7,7 @@ use std::time::Duration;
 use apify_client::models::{ActorRun, Webhook};
 use apify_client::{
     ActorStartOptions, ApifyClient, ApifyClientError, ApifyClientResult, RunResurrectOptions, TaskStartOptions,
+    WaitForResources,
 };
 use chrono::Utc;
 use crawlee::StorageIdentifier;
@@ -31,17 +32,35 @@ pub enum RunTimeout {
     Inherit,
 }
 
-/// Options of [`Actor::call`], [`Actor::start`], [`Actor::call_task`] and [`Actor::start_task`].
+/// Options of [`Actor::call`]. The run options of the API are those of JS v4, which has no
+/// `maxItems` (use `max_total_charge_usd`) and sets `runTimeoutSecs` through `timeout`.
 #[derive(Clone, Debug, Default)]
 pub struct CallOptions {
     /// Run with another token than the Actor's.
     pub token: Option<String>,
+    /// The timeout of the run.
     pub timeout: Option<RunTimeout>,
-    /// Build, memory and the other run options of the API. Use `max_total_charge_usd` to cap the
-    /// cost of the run: `max_items` (pay-per-result only) was removed from the options in JS v4.
-    pub start: ActorStartOptions,
-    /// How long `call` waits for the run to finish; `None` waits until it does.
+    /// The tag or number of the build to run.
+    pub build: Option<String>,
+    /// The memory of the run, in megabytes.
+    pub memory_mbytes: Option<i64>,
+    /// Ad-hoc webhooks of the run.
+    pub webhooks: Option<Vec<serde_json::Value>>,
+    /// The most the run may cost, in USD.
+    pub max_total_charge_usd: Option<f64>,
+    /// Restart the run when it fails.
+    pub restart_on_error: Option<bool>,
+    /// Retry the start while the account lacks memory or Actor jobs for it (`waitForResources` of
+    /// the API client).
+    pub wait_for_resources: Option<WaitForResources>,
+    /// The content type of the input; JSON by default.
+    pub content_type: Option<String>,
+    /// The permission level of the run, instead of the Actor's.
+    pub force_permission_level: Option<String>,
+    /// How long to wait for the run to finish; `None` waits until it does.
     pub wait: Option<Duration>,
+    /// Where the log of the run goes while it is waited for.
+    pub log: RunLog,
     /// Gracefully abort the child run when this run is gracefully aborted, or when it exits through
     /// [`Actor::exit`], [`Actor::fail`] or [`Actor::main`], whatever the exit code. A hard abort,
     /// timeout or crash of this run leaves the child run running, and so does ending this run
@@ -58,19 +77,152 @@ pub struct CallOptions {
     /// during which none of them goes. Once this run is aborting, migrating or exiting, they fail
     /// instead.
     pub wait_for_capacity: bool,
-    /// Where `call` and `call_task` put the log of the run they started.
+}
+
+/// Options of [`Actor::start`]: those of [`CallOptions`] without the wait.
+#[derive(Clone, Debug, Default)]
+pub struct StartOptions {
+    /// Run with another token than the Actor's.
+    pub token: Option<String>,
+    /// The timeout of the run.
+    pub timeout: Option<RunTimeout>,
+    /// The tag or number of the build to run.
+    pub build: Option<String>,
+    /// The memory of the run, in megabytes.
+    pub memory_mbytes: Option<i64>,
+    /// Ad-hoc webhooks of the run.
+    pub webhooks: Option<Vec<serde_json::Value>>,
+    /// The most the run may cost, in USD.
+    pub max_total_charge_usd: Option<f64>,
+    /// Restart the run when it fails.
+    pub restart_on_error: Option<bool>,
+    /// Retry the start while the account lacks memory or Actor jobs for it (`waitForResources` of
+    /// the API client).
+    pub wait_for_resources: Option<WaitForResources>,
+    /// The content type of the input; JSON by default.
+    pub content_type: Option<String>,
+    /// The permission level of the run, instead of the Actor's.
+    pub force_permission_level: Option<String>,
+    /// Gracefully abort the child run when this run is gracefully aborted, or when it exits through
+    /// [`Actor::exit`], [`Actor::fail`] or [`Actor::main`], whatever the exit code. A hard abort,
+    /// timeout or crash of this run leaves the child run running, and so does ending this run
+    /// without `Actor::exit`.
+    ///
+    /// Once this run is being aborted or is exiting, a call with this option fails instead of
+    /// starting a run. A finished child run that is resurrected, e.g. with [`Actor::resurrect`],
+    /// keeps its finished status in the record and is not aborted. It cannot be combined with
+    /// `token`, since the token is not stored. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
+    pub abort_with_parent: bool,
+    /// Wait for memory and Actor jobs on the account, as `apify-orchestrator` does, instead of
+    /// failing when the platform refuses the start for lack of them. The starts with this option
+    /// go one at a time. A refused one is tried again every second once 10 seconds have passed,
+    /// during which none of them goes. Once this run is aborting, migrating or exiting, they fail
+    /// instead.
+    pub wait_for_capacity: bool,
+}
+
+/// Options of [`Actor::call_task`]: those of [`CallOptions`] without the ones of the input, which
+/// the task has.
+#[derive(Clone, Debug, Default)]
+pub struct CallTaskOptions {
+    /// Run with another token than the Actor's.
+    pub token: Option<String>,
+    /// The timeout of the run.
+    pub timeout: Option<RunTimeout>,
+    /// The tag or number of the build to run.
+    pub build: Option<String>,
+    /// The memory of the run, in megabytes.
+    pub memory_mbytes: Option<i64>,
+    /// Ad-hoc webhooks of the run.
+    pub webhooks: Option<Vec<serde_json::Value>>,
+    /// The most the run may cost, in USD.
+    pub max_total_charge_usd: Option<f64>,
+    /// Restart the run when it fails.
+    pub restart_on_error: Option<bool>,
+    /// Retry the start while the account lacks memory or Actor jobs for it (`waitForResources` of
+    /// the API client).
+    pub wait_for_resources: Option<WaitForResources>,
+    /// How long to wait for the run to finish; `None` waits until it does.
+    pub wait: Option<Duration>,
+    /// Where the log of the run goes while it is waited for.
     pub log: RunLog,
+    /// Gracefully abort the child run when this run is gracefully aborted, or when it exits through
+    /// [`Actor::exit`], [`Actor::fail`] or [`Actor::main`], whatever the exit code. A hard abort,
+    /// timeout or crash of this run leaves the child run running, and so does ending this run
+    /// without `Actor::exit`.
+    ///
+    /// Once this run is being aborted or is exiting, a call with this option fails instead of
+    /// starting a run. A finished child run that is resurrected, e.g. with [`Actor::resurrect`],
+    /// keeps its finished status in the record and is not aborted. It cannot be combined with
+    /// `token`, since the token is not stored. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
+    pub abort_with_parent: bool,
+    /// Wait for memory and Actor jobs on the account, as `apify-orchestrator` does, instead of
+    /// failing when the platform refuses the start for lack of them. The starts with this option
+    /// go one at a time. A refused one is tried again every second once 10 seconds have passed,
+    /// during which none of them goes. Once this run is aborting, migrating or exiting, they fail
+    /// instead.
+    pub wait_for_capacity: bool,
+}
+
+/// Options of [`Actor::start_task`]: those of [`CallTaskOptions`] without the wait.
+#[derive(Clone, Debug, Default)]
+pub struct StartTaskOptions {
+    /// Run with another token than the Actor's.
+    pub token: Option<String>,
+    /// The timeout of the run.
+    pub timeout: Option<RunTimeout>,
+    /// The tag or number of the build to run.
+    pub build: Option<String>,
+    /// The memory of the run, in megabytes.
+    pub memory_mbytes: Option<i64>,
+    /// Ad-hoc webhooks of the run.
+    pub webhooks: Option<Vec<serde_json::Value>>,
+    /// The most the run may cost, in USD.
+    pub max_total_charge_usd: Option<f64>,
+    /// Restart the run when it fails.
+    pub restart_on_error: Option<bool>,
+    /// Retry the start while the account lacks memory or Actor jobs for it (`waitForResources` of
+    /// the API client).
+    pub wait_for_resources: Option<WaitForResources>,
+    /// Gracefully abort the child run when this run is gracefully aborted, or when it exits through
+    /// [`Actor::exit`], [`Actor::fail`] or [`Actor::main`], whatever the exit code. A hard abort,
+    /// timeout or crash of this run leaves the child run running, and so does ending this run
+    /// without `Actor::exit`.
+    ///
+    /// Once this run is being aborted or is exiting, a call with this option fails instead of
+    /// starting a run. A finished child run that is resurrected, e.g. with [`Actor::resurrect`],
+    /// keeps its finished status in the record and is not aborted. It cannot be combined with
+    /// `token`, since the token is not stored. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
+    pub abort_with_parent: bool,
+    /// Wait for memory and Actor jobs on the account, as `apify-orchestrator` does, instead of
+    /// failing when the platform refuses the start for lack of them. The starts with this option
+    /// go one at a time. A refused one is tried again every second once 10 seconds have passed,
+    /// during which none of them goes. Once this run is aborting, migrating or exiting, they fail
+    /// instead.
+    pub wait_for_capacity: bool,
 }
 
 /// Where [`Actor::call`] and [`Actor::call_task`] put the log of the run they started.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub enum RunLog {
     /// Into this run's log while the run is waited for, each message prefixed with the name of the
     /// Actor and the run id.
     #[default]
     Redirect,
+    /// To a function, which takes each message as it is (a custom `Log` in JS).
+    Custom(Arc<dyn Fn(&str) + Send + Sync>),
     /// Nowhere (`log: null` in JS).
     Off,
+}
+
+impl std::fmt::Debug for RunLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunLog::Redirect => f.write_str("Redirect"),
+            RunLog::Custom(_) => f.write_str("Custom(..)"),
+            RunLog::Off => f.write_str("Off"),
+        }
+    }
 }
 
 /// Options of [`Actor::resurrect`]. Options left out keep the values of the original run.
@@ -78,9 +230,79 @@ pub enum RunLog {
 pub struct ResurrectOptions {
     /// Resurrect with another token than the Actor's.
     pub token: Option<String>,
+    /// The timeout of the run.
     pub timeout: Option<RunTimeout>,
-    /// Build, memory and the other run options of the API.
-    pub resurrect: RunResurrectOptions,
+    /// The tag or number of the build to run.
+    pub build: Option<String>,
+    /// The memory of the run, in megabytes.
+    pub memory_mbytes: Option<i64>,
+    /// The most the run may cost, in USD.
+    pub max_total_charge_usd: Option<f64>,
+    /// Restart the run when it fails.
+    pub restart_on_error: Option<bool>,
+}
+
+/// What a start of a run takes, from any of the options of a start or a call.
+struct RunStart {
+    token: Option<String>,
+    timeout: Option<RunTimeout>,
+    start: ActorStartOptions,
+    abort_with_parent: bool,
+    wait_for_capacity: bool,
+}
+
+/// What a call waits with.
+struct RunWait {
+    wait: Option<Duration>,
+    log: RunLog,
+}
+
+macro_rules! run_start {
+    ($options:expr, $content_type:expr, $force_permission_level:expr) => {
+        RunStart {
+            token: $options.token,
+            timeout: $options.timeout,
+            start: ActorStartOptions {
+                build: $options.build,
+                memory_mbytes: $options.memory_mbytes,
+                webhooks: $options.webhooks,
+                max_total_charge_usd: $options.max_total_charge_usd,
+                restart_on_error: $options.restart_on_error,
+                wait_for_resources: $options.wait_for_resources,
+                content_type: $content_type,
+                force_permission_level: $force_permission_level,
+                ..ActorStartOptions::default()
+            },
+            abort_with_parent: $options.abort_with_parent,
+            wait_for_capacity: $options.wait_for_capacity,
+        }
+    };
+}
+
+impl From<CallOptions> for (RunStart, RunWait) {
+    fn from(options: CallOptions) -> Self {
+        let wait = RunWait { wait: options.wait, log: options.log.clone() };
+        (run_start!(options, options.content_type, options.force_permission_level), wait)
+    }
+}
+
+impl From<StartOptions> for RunStart {
+    fn from(options: StartOptions) -> Self {
+        run_start!(options, options.content_type, options.force_permission_level)
+    }
+}
+
+impl From<CallTaskOptions> for (RunStart, RunWait) {
+    fn from(options: CallTaskOptions) -> Self {
+        let wait = RunWait { wait: options.wait, log: options.log.clone() };
+        (run_start!(options, None, None), wait)
+    }
+}
+
+impl From<StartTaskOptions> for RunStart {
+    fn from(options: StartTaskOptions) -> Self {
+        run_start!(options, None, None)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -158,7 +380,7 @@ impl Actor {
         }
     }
 
-    fn start_options(options: &CallOptions) -> ActorStartOptions {
+    fn start_options(options: &RunStart) -> ActorStartOptions {
         let mut start = options.start.clone();
         if let Some(timeout_secs) = Self::timeout_secs(options.timeout) {
             start.run_timeout_secs = timeout_secs;
@@ -172,7 +394,7 @@ impl Actor {
         kind: &'static str,
         id: &str,
         input: Option<&T>,
-        options: &CallOptions,
+        options: &RunStart,
         request_timeout: Option<apify_client::Timeout>,
     ) -> ApifyClientResult<ActorRun> {
         let custom_client = options.token.as_deref().map(Self::new_client);
@@ -204,16 +426,21 @@ impl Actor {
         kind: &'static str,
         id: &str,
         input: Option<&T>,
-        options: CallOptions,
+        (options, run_wait): (RunStart, RunWait),
     ) -> ApifyClientResult<ActorRun> {
         let client = Self::client_for(options.token.as_deref());
-        let wait = options.wait.map(|wait| wait.as_secs() as i64);
+        let wait = run_wait.wait.map(|wait| wait.as_secs() as i64);
         // As JS's `timeoutSecs: 'noTimeout'`: a start that takes long is waited for.
         let run = Self::start_run(kind, id, input, &options, Some(apify_client::Timeout::NoTimeout)).await?;
-        let streamed_log = match options.log {
-            RunLog::Redirect => {
+        let to = match run_wait.log {
+            RunLog::Redirect => Some(None),
+            RunLog::Custom(to) => Some(Some(to)),
+            RunLog::Off => None,
+        };
+        let streamed_log = match to {
+            Some(to) => {
                 let token = options.token.as_deref().or(Self::configuration().token.as_deref());
-                match StreamedLog::start(&client, token, &run.id, None).await {
+                match StreamedLog::start(&client, token, &run.id, None, to).await {
                     Ok(streamed_log) => Some(streamed_log),
                     Err(err) => {
                         tracing::warn!(
@@ -224,7 +451,7 @@ impl Actor {
                     }
                 }
             }
-            RunLog::Off => None,
+            None => None,
         };
         let finished = client.run(run.id).wait_for_finish(wait).await;
         if let Some(streamed_log) = streamed_log {
@@ -241,25 +468,25 @@ impl Actor {
         input: Option<&T>,
         options: CallOptions,
     ) -> ApifyClientResult<ActorRun> {
-        Self::call_run("actor", actor_id, input, options).await
+        Self::call_run("actor", actor_id, input, options.into()).await
     }
 
     /// Starts an Actor without waiting for its run to finish.
     pub async fn start<T: Serialize>(
         actor_id: &str,
         input: Option<&T>,
-        options: CallOptions,
+        options: StartOptions,
     ) -> ApifyClientResult<ActorRun> {
-        Self::start_run("actor", actor_id, input, &options, None).await
+        Self::start_run("actor", actor_id, input, &options.into(), None).await
     }
 
     /// Runs a task, with `input` overriding the task's input, and waits for the run to finish.
     pub async fn call_task<T: Serialize>(
         task_id: &str,
         input: Option<&T>,
-        options: CallOptions,
+        options: CallTaskOptions,
     ) -> ApifyClientResult<ActorRun> {
-        Self::call_run("task", task_id, input, options).await
+        Self::call_run("task", task_id, input, options.into()).await
     }
 
     /// Starts a task, with `input` overriding the task's input, without waiting for the run to
@@ -267,16 +494,22 @@ impl Actor {
     pub async fn start_task<T: Serialize>(
         task_id: &str,
         input: Option<&T>,
-        options: CallOptions,
+        options: StartTaskOptions,
     ) -> ApifyClientResult<ActorRun> {
-        Self::start_run("task", task_id, input, &options, None).await
+        Self::start_run("task", task_id, input, &options.into(), None).await
     }
 
     /// Resurrects a finished run (`SUCCEEDED`, `FAILED`, `ABORTED` or `TIMED-OUT`): it goes back
     /// to `RUNNING` and keeps its default storages.
     pub async fn resurrect(run_id: &str, options: ResurrectOptions) -> ApifyClientResult<ActorRun> {
         let client = Self::client_for(options.token.as_deref());
-        let mut resurrect = options.resurrect;
+        let mut resurrect = RunResurrectOptions {
+            build: options.build,
+            memory_mbytes: options.memory_mbytes,
+            max_total_charge_usd: options.max_total_charge_usd,
+            restart_on_error: options.restart_on_error,
+            ..RunResurrectOptions::default()
+        };
         if let Some(timeout_secs) = Self::timeout_secs(options.timeout) {
             resurrect.run_timeout_secs = timeout_secs;
         }
@@ -411,8 +644,8 @@ fn task_start_options(start: ActorStartOptions) -> TaskStartOptions {
         build: start.build,
         memory_mbytes: start.memory_mbytes,
         run_timeout_secs: start.run_timeout_secs,
-        wait_for_finish: start.wait_for_finish,
-        max_items: start.max_items,
+        wait_for_finish: None,
+        max_items: None,
         max_total_charge_usd: start.max_total_charge_usd,
         restart_on_error: start.restart_on_error,
         webhooks: start.webhooks,

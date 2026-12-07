@@ -163,7 +163,8 @@ fn pkcs1_to_pkcs8(pkcs1: &[u8]) -> Vec<u8> {
 impl InputSecretsKey {
     /// The key from the values of `APIFY_INPUT_SECRETS_PRIVATE_KEY_FILE` (base64 of a PEM) and
     /// `APIFY_INPUT_SECRETS_PRIVATE_KEY_PASSPHRASE`. Supported: RSA keys in PKCS#1 (legacy
-    /// encrypted with DES-EDE3-CBC or AES-CBC, or not encrypted) and unencrypted PKCS#8.
+    /// encrypted with DES-EDE3-CBC or AES-CBC, or not encrypted) and PKCS#8 (encrypted with PBES2,
+    /// as Node.js writes it, or not encrypted).
     pub fn from_base64_pem(key_file: &str, passphrase: &str) -> Result<Self, SecretsError> {
         let pem = base64::engine::general_purpose::STANDARD
             .decode(key_file.trim())
@@ -183,6 +184,14 @@ impl InputSecretsKey {
                 pkcs1_to_pkcs8(&pkcs1)
             }
             "PRIVATE KEY" => der,
+            "ENCRYPTED PRIVATE KEY" => {
+                let encrypted = pkcs8::EncryptedPrivateKeyInfo::try_from(der.as_slice())
+                    .map_err(|err| error(format!("invalid encrypted private key: {err}")))?;
+                let decrypted = encrypted
+                    .decrypt(passphrase)
+                    .map_err(|err| error(format!("invalid private key (wrong passphrase?): {err}")))?;
+                decrypted.as_bytes().to_vec()
+            }
             other => return Err(error(format!("unsupported private key type {other}"))),
         };
         let key = PrivateDecryptingKey::from_pkcs8(&pkcs8)
@@ -306,7 +315,7 @@ mod tests {
     fn the_same_key_decrypts_the_values_in_every_supported_format() {
         let fixture = fixture();
         let formats = key_formats();
-        for format in ["pkcs1", "pkcs1Aes256Cbc", "pkcs1Aes128Cbc", "pkcs8"] {
+        for format in ["pkcs1", "pkcs1Aes256Cbc", "pkcs1Aes128Cbc", "pkcs8", "encryptedPkcs8"] {
             let key = InputSecretsKey::from_base64_pem(formats[format].as_str().unwrap(), "pwd1234")
                 .unwrap_or_else(|err| panic!("{format}: {err}"));
             let encrypted = fixture["encrypted"].as_object().unwrap().clone();
@@ -318,18 +327,9 @@ mod tests {
     #[test]
     fn an_aes_encrypted_key_with_a_wrong_passphrase_fails() {
         let formats = key_formats();
-        for format in ["pkcs1Aes256Cbc", "pkcs1Aes128Cbc"] {
+        for format in ["pkcs1Aes256Cbc", "pkcs1Aes128Cbc", "encryptedPkcs8"] {
             assert!(InputSecretsKey::from_base64_pem(formats[format].as_str().unwrap(), "wrong").is_err(), "{format}");
         }
-    }
-
-    /// An encrypted PKCS#8 key (`ENCRYPTED PRIVATE KEY`) is refused with its type, where Node's
-    /// `createPrivateKey` would decrypt it. The platform sends legacy encrypted PKCS#1 keys.
-    #[test]
-    fn an_encrypted_pkcs8_key_is_refused_with_its_type() {
-        let file = key_formats()["encryptedPkcs8"].as_str().unwrap().to_owned();
-        let err = InputSecretsKey::from_base64_pem(&file, "pwd1234").unwrap_err();
-        assert_eq!(err.to_string(), "unsupported private key type ENCRYPTED PRIVATE KEY");
     }
 
     #[test]

@@ -63,7 +63,7 @@ async fn run() -> anyhow::Result<()> {
 ```
 
 `Actor::main(|| async { ... })` does the same in one call, with exit code 91 when the function
-fails.
+fails. It returns the error of `init`.
 
 [`templates/actor`](templates/actor) is a complete Actor: Dockerfile, `.actor/actor.json` and an
 input schema. Copy it and `apify push`.

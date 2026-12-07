@@ -35,6 +35,8 @@ lru = "0.16"
 md-5 = "0.10"
 pprof = { version = "0.15", default-features = false, features = ["flamegraph", "framehop-unwinder", "prost-codec"], optional = true }
 parking_lot = "0.12"
+# Encrypted PKCS#8 keys of input secrets, as Node.js writes them.
+pkcs8 = { version = "0.10", features = ["encryption", "3des", "sha1-insecure"] }
 rand = "0.9"
 fancy-regex = "0.20"
 regex = "1"

@@ -21,7 +21,7 @@ These differences exist to make runs cheaper or faster.
 - **A single-consumer request queue lists its requests only until it knows all of them.** The
   platform bills one read per listed request. The JS SDK lists the queue head (at most 1,000
   requests, the ones in progress included) whenever its local head is nearly empty, twice per
-  `isFinished`, which the crawler calls after every request and every 500 ms. So a run with 1,000
+  readiness check of the crawler's pool, which runs after every request and every 500 ms. So a run with 1,000
   requests in progress paid up to 2,000 reads per check, and once 1,000 were in progress the
   listing showed none of the others: a resurrected run could not run more than about 1,000
   requests at once.
@@ -61,8 +61,10 @@ These differences exist to make runs cheaper or faster.
 ### Run time and latency
 
 - **`init` makes its API calls at the same time.** The JS SDK connects to the platform events
-  websocket, then loads the tracked child runs, then reads the run for its pricing, one after
-  another. Here the three are made at once, and an error of the websocket is still reported first.
+  websocket, then loads the tracked child runs, then sets up charging (it reads the charged counts
+  saved in the default key-value store, and the run when the environment has no pricing), one
+  after another. Here the three are made at once, and an error of the websocket is still reported
+  first.
 - **The default storages and some records are read ahead during `init`.** On the platform,
   `init` starts reading the metadata of the default dataset and key-value store (which opening
   them reads), the input record, the tracked child runs and the records of
@@ -83,22 +85,22 @@ These differences exist to make runs cheaper or faster.
   wait for each other's API calls (JS holds its charge lock across the call). Charge calls can
   then reach the platform in another order than they were counted, and a charge in flight holds
   its share of the budget until it fails and is taken back.
-- **A Server Actor run fetches its Actor while it reads the run.** In standby, the JS SDK starts
-  fetching both in `init`, and its charging manager waits for the run before it asks for the
-  Actor. Here charging fetches them at once. Both are kept: `Actor::get_current_run` returns the
-  run that charging read, as `Actor.getCurrentRun()` does.
+- **A Server Actor run fetches the run and the Actor only when charging needs them.** In
+  standby, the JS SDK's `init` starts fetching both, whatever the pricing. Here they are fetched,
+  at the same time, only when the environment has no pricing or the run may be multi-tenant (an
+  empty pricing). Both are kept: `Actor::get_current_run` returns the run that charging read, and
+  fetches it on first use otherwise, as `Actor.getCurrentRun()` does.
 
 ## Configuration
 
 - **"At home" has one source.** The JS SDK reads `APIFY_IS_AT_HOME` both through `Configuration`
   (coerced like a boolean, so `0` and `false` are false) and directly with `!!process.env[...]` (so
   any non-empty value is true). Here it is always `Configuration::is_at_home`.
-- **Invalid numbers and dates of the SDK's settings are ignored.** A value such as
-  `APIFY_PROXY_PORT=abc` or `ACTOR_STARTED_AT=yesterday` falls back to the default with a warning,
-  as does a port over 65535 (which JS takes, to fail when it listens). The JS SDK throws when the
-  configuration is constructed. Dates are read as RFC 3339, which the platform sets. The settings
-  crawlee-rs reads (the `CRAWLEE_*` variables and their aliases, such as `APIFY_MEMORY_MBYTES`)
-  fail as in JS: `Configuration::from_env` panics on an invalid one.
+- **A port over 65535 is an invalid setting.** Invalid numbers and dates fail as in JS:
+  `Configuration::try_from_env` returns a `ConfigurationError`, `Actor::init` fails with it, and
+  `Configuration::from_env` panics. A port such as `APIFY_CONTAINER_PORT=70000` is one of them,
+  where JS takes it and fails only when it listens. Dates are read as RFC 3339, which the platform
+  sets, where JS takes anything `Date` parses.
 
 ## Storages
 
@@ -115,28 +117,9 @@ These differences exist to make runs cheaper or faster.
   progress returns at once, and the process lives on until the first one ends it. Here returning
   could end `main` and drop the tokio runtime mid-teardown, so the second call waits instead (for
   ever, when the first one exits the process).
-- **The Actor's functions panic before `Actor::init()`.** Calling them first is a bug in the code;
-  the JS SDK warns and continues with an uninitialized Actor, and a later `init()` throws when the
-  call opened a storage. `Actor::on` and `Actor::off` are the
-  exception: as in JS, listeners added before `init` are queued and attached by it.
 - **A charge count cannot be negative.** `ChargeOptions::count` is a `u64`. A count of 0 is
   ignored as JS ignores a non-positive one: nothing is sent or counted, and its idempotency key
   is not kept.
-- **Shared request queues can prolong locks.** `extend_request_processing_time` prolongs the
-  platform lock of a request in progress; the JS SDK never prolongs locks.
-
-- **`CallOptions::start` still has `max_items`.** JS v4 removed `maxItems` from the run options.
-  Here the field belongs to the API client's `ActorStartOptions`, so it stays, and the docs point
-  to `max_total_charge_usd`.
-
-## Input
-
-- **Encrypted PKCS#8 keys are not supported for input secrets.** The platform's key is a legacy
-  encrypted PKCS#1 PEM (DES-EDE3-CBC), which is supported, as are AES-CBC encrypted and
-  unencrypted keys. Node.js also reads `BEGIN ENCRYPTED PRIVATE KEY` PEMs.
-- **Pseudo-URLs escape characters above U+00FF correctly.** `purlToRegExp` writes them as
-  `\xHHHH`, which a JavaScript regex reads as `\xHH` followed by two literal characters, so such
-  pseudo-URLs never match. Here they match the character.
 
 ## Probable JS bugs
 
@@ -145,10 +128,10 @@ These differences exist to make runs cheaper or faster.
   run. In JS the dataset backend charges the item event first, which takes the run over the
   budget, and `charge(eventName)` then charges 0: the event is never charged for the stored
   item. Here every event of the push is charged for it.
-- **`exit` reports teardown errors and still sets the terminal status message.** In JS, an error
-  of the storage teardown, or the timeout, is swallowed by the `catch` around the teardown, and
-  the process exits at once, without the terminal status message. Here the error is logged and
-  the status message is set.
+- **`exit` reports a teardown error and still sets the terminal status message.** In JS, an
+  error of the storage teardown is swallowed by the `catch` around the teardown, and the process
+  exits at once, without the terminal status message. Here the error is logged and the status
+  message is set. On the timeout, neither SDK sets it.
 - **A malformed local `actor.json` or input schema is ignored.** JS's `getInput` throws the raw
   `SyntaxError` of `JSON.parse`, or a `TypeError` for a schema without `properties`. Here such a
   file counts as missing (when `actor.json` declares a schema that cannot be read, with JS's
@@ -158,31 +141,33 @@ These differences exist to make runs cheaper or faster.
   every listener of the event, the SDK's own included (the graceful `aborting`/`migrating`
   handlers and the status message forwarder). Here `Actor::off` takes the `ActorListenerId` that
   `Actor::on` returned, so only the Actor's listeners can be removed.
+- **Pseudo-URLs escape characters above U+00FF correctly.** `purlToRegExp` writes them as
+  `\xHHHH`, which a JavaScript regex reads as `\xHH` followed by two literal characters, so such
+  pseudo-URLs never match. Here they match the character.
+- **Shared request queues can prolong locks.** `extend_request_processing_time` prolongs the
+  platform lock of a request in progress; the JS SDK never prolongs locks, so a request that takes
+  longer than the lock can be taken by another consumer.
+- **Requests added as handled stay handled.** A request added with `handled_at` set does not
+  enter the local head, and counts as handled in the queue's counters, as the platform counts it.
 
 ## The Rust API
 
 These follow from Rust's types, or keep the API idiomatic where JS's shape would not be.
 
-- **Storages are opened by `StorageIdentifier`.** JS takes a string that is tried as an id, then
-  as a name. Here the caller says which it is (`StorageIdentifier::id`, `::name`, `::alias`,
-  `Default`), so no lookup is made to find out.
-- **Services set before `init` are an error.** JS fails `init` when a storage was opened before
-  it (with default services) and keeps compatible services otherwise. Here `init` installs the
-  Actor's services globally and fails with `InitError::ServicesAlreadySet` when any were set
-  before; custom storage goes through `InitOptions::storage`.
-- **`main` returns `()`, and exits with 92 when `init` fails.** JS's `main` returns the user
-  function's value, and an `init` error rejects its promise (Node then exits with 1). Here the
-  value stays with the user function, and an `init` error is logged and exits with
-  `exit_codes::ERROR_UNKNOWN`.
-- **`get_input` deserializes.** `Actor::get_input::<T>()` reads the input into `T` (a
-  `serde_json::Value` for anything); `get_input_raw` returns the `Input` as stored (JSON, text or
-  bytes), as JS's `getInput` returns any value.
+- **Storages are opened by `StorageIdentifier`.** JS takes `{ id }`, `{ name }` or `{ alias }`, or
+  a bare string that is tried as an id, then as a name. Here there is no bare string: the caller
+  says which it is (`StorageIdentifier::id`, `::name`, `::alias`, `Default`).
+- **The Actor's functions panic before `Actor::init()`.** Calling them first is a bug in the code;
+  the JS SDK warns and continues with an uninitialized Actor, and a later `init()` throws after any
+  call that warned. `Actor::on` and `Actor::off` are the exception: as in JS, listeners added
+  before `init` are queued and attached by it.
+- **A second `init` during the first waits for it.** JS's returns at once, while the Actor is
+  still being initialized.
 - **Logging goes through `tracing`.** `log::init` installs a `tracing` subscriber at the level of
   `APIFY_LOG_LEVEL`; `RUST_LOG`, when set, wins. A line is the time, the level, the target and
-  the fields, as `tracing` writes them; like JS, it leaves out the spans the event is in. There is
-  no JSON log format (`APIFY_LOG_FORMAT=json`).
-- **One `CallOptions` for `call`, `start`, `call_task` and `start_task`.** JS has a type of options
-  for each. There is no custom logger for a redirected run log: it goes to the `tracing` log.
+  the fields, as `tracing` writes them; like JS, it leaves out the spans the event is in. With
+  `APIFY_LOG_FORMAT=json`, a line is the JSON object of JS, with the target where JS has the
+  prefix.
 - **Arguments are checked by their types, not at run time.** JS validates the arguments of its
   functions with zod (`ow` before), and warns when the installed crawlee version differs from
   its own. Here the types reject what JS's validation would, and Cargo resolves one crawlee-rs
@@ -195,9 +180,6 @@ These follow from Rust's types, or keep the API idiomatic where JS's shape would
   does what JS's constructor and `initialize` do, so there is no `initialize`.
 - **`systemInfo` becomes a crawlee-rs `SystemInfo`.** When the platform's event leaves out the
   total memory, the run's memory limit stands in for it.
-- **A start waiting for a child run slot has no timeout.** With `max_concurrent_child_runs`, a
-  start waits while the active child runs (an `ABORTING` one included) fill the slots; it fails
-  once this run aborts or exits, and is cancelled by dropping its future.
 - **URL filters apply the five options of the input editors.** `method`, `payload`, `label`,
   `userData` and `headers` are typed; JS spreads whatever the item holds over the request. A
   `None` from the transform skips the request, and no transform (no patterns) leaves requests
@@ -220,10 +202,8 @@ These follow from Rust's types, or keep the API idiomatic where JS's shape would
   item with each of several events in one call, and stores as many items as the budget allows
   for all of their events together. JS charges one event per push; charging the others separately
   afterwards cannot keep the items and their charges within one budget.
-- **Starts that wait for capacity.** With `CallOptions::wait_for_capacity`, a start the platform
-  refuses for lack of memory or Actor jobs on the account waits and is tried again, as
-  `apify-orchestrator` does, instead of failing. The starts with this option go one at a time.
+- **Starts that wait for capacity.** With `wait_for_capacity` in the options of a start or a
+  call, a start the platform refuses for lack of memory or Actor jobs on the account waits and is
+  tried again, as `apify-orchestrator` does, instead of failing. The starts with this option go one at a time.
   It is off by default.
-- **Requests added as handled stay handled.** A request added with `handled_at` set does not
-  enter the local head, and counts as handled in the queue's counters, as the platform counts it.
 - **Debug logs of each API call** have no JS counterpart.

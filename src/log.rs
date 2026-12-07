@@ -15,7 +15,11 @@
 //! A line is the time, the level, the target and the fields of the event, as `tracing`'s default
 //! format writes them, without the spans the event is in: the log of JS shows none, and
 //! crawlee-rs's spans carry their OpenTelemetry attributes, which would make a line of a request
-//! handler some 700 characters long, more than the platform shows of a line.
+//! handler some 700 characters long, more than the platform shows of a line. With
+//! `APIFY_LOG_FORMAT=json`, a line is a JSON object, as `LoggerJson` of JS writes it: the time,
+//! the level, the message after the target (the prefix in JS) and the other fields. Errors and
+//! warnings go to stderr, the rest to stdout, as JS logs them with `console.error`, `console.warn`
+//! and `console.log`.
 
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Write as _};
@@ -31,6 +35,7 @@ use tracing_subscriber::filter::{EnvFilter, FilterExt as _, FilterFn, Targets};
 use tracing_subscriber::fmt::FmtContext;
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
 use tracing_subscriber::fmt::time::{FormatTime as _, SystemTime};
+use tracing_subscriber::fmt::writer::MakeWriterExt as _;
 use tracing_subscriber::layer::{Context, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -112,15 +117,17 @@ pub fn init(options: LogOptions) -> anyhow::Result<()> {
             EnvFilter::new(directives(LogLevel::Info, &crates))
         }
     };
+    let json = json_format_from_env();
     let (filter, handle) = reload::Layer::new(filter);
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
-                .event_format(LineFormat)
-                .with_ansi(std::io::stdout().is_terminal())
+                .event_format(LineFormat { json })
+                .with_writer(std::io::stderr.with_max_level(Level::WARN).or_else(std::io::stdout))
+                .with_ansi(!json && std::io::stdout().is_terminal())
                 .with_filter(filter),
         )
-        .with(startup_debug(&crates)?)
+        .with(startup_debug(&crates, json)?)
         .try_init()?;
     let _ = LOG.set(Log { filter: handle, crates });
     Ok(())
@@ -155,8 +162,24 @@ fn directives(level: LogLevel, crates: &[String]) -> String {
         .join(",")
 }
 
-/// The format of a line: [`tracing_subscriber`]'s default one without the spans.
-struct LineFormat;
+/// Whether `APIFY_LOG_FORMAT` asks for JSON lines (`getFormatFromEnv` of `@apify/log`): `json`
+/// or `text` in any case, text when unset, and text with a warning for anything else.
+fn json_format_from_env() -> bool {
+    let format = std::env::var("APIFY_LOG_FORMAT").ok().filter(|value| !value.is_empty());
+    match format.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("json") => true,
+        None | Some("text") => false,
+        Some(_) => {
+            eprintln!("Unknown value for environment variable APIFY_LOG_FORMAT: {}", format.unwrap_or_default());
+            false
+        }
+    }
+}
+
+/// The format of a line: [`tracing_subscriber`]'s default one without the spans, or JSON.
+struct LineFormat {
+    json: bool,
+}
 
 impl<S, N> FormatEvent<S, N> for LineFormat
 where
@@ -168,6 +191,9 @@ where
         let normalized = event.normalized_metadata();
         let metadata = normalized.as_ref().unwrap_or_else(|| event.metadata());
         let level = *metadata.level();
+        if self.json {
+            return writeln!(writer, "{}", json_line(level, metadata.target(), event));
+        }
         let (dimmed, color, reset) = if writer.has_ansi_escapes() {
             let color = match level {
                 Level::TRACE => "\x1b[35m",
@@ -188,6 +214,74 @@ where
     }
 }
 
+/// A line of `LoggerJson` in JS: `{time, level, msg, ...data}`, where the data are the fields of
+/// the event, which replace those of the same name.
+fn json_line(level: Level, target: &str, event: &Event<'_>) -> String {
+    let mut visitor = JsonVisitor::default();
+    event.record(&mut visitor);
+    let level = match level {
+        Level::ERROR => "ERROR",
+        Level::WARN => "WARNING",
+        Level::INFO => "INFO",
+        Level::DEBUG | Level::TRACE => "DEBUG",
+    };
+    let mut record = serde_json::Map::new();
+    let time = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    record.insert("time".to_owned(), time.into());
+    record.insert("level".to_owned(), level.into());
+    record.insert("msg".to_owned(), format!("{target}: {}", visitor.message).into());
+    record.extend(visitor.fields);
+    serde_json::Value::Object(record).to_string()
+}
+
+/// The message and the other fields of an event, as JSON values.
+#[derive(Default)]
+struct JsonVisitor {
+    message: String,
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl JsonVisitor {
+    fn record(&mut self, field: &Field, value: serde_json::Value) {
+        // The metadata of the `log` crate's events, which the line has already.
+        if field.name().starts_with("log.") {
+            return;
+        }
+        match (field.name(), value) {
+            ("message", serde_json::Value::String(message)) => self.message = message,
+            (name, value) => {
+                self.fields.insert(name.to_owned(), value);
+            }
+        }
+    }
+}
+
+impl Visit for JsonVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.record(field, format!("{value:?}").into());
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.record(field, value.into());
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.record(field, value.into());
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.record(field, value.into());
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.record(field, value.into());
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.record(field, value.into());
+    }
+}
+
 /// Whether debug lines are still kept.
 static BUFFERING: AtomicBool = AtomicBool::new(false);
 static STARTUP_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -202,23 +296,33 @@ fn flush_startup_debug() {
 }
 
 /// The layer that keeps the debug lines of `crates` while [`BUFFERING`].
-fn startup_debug<S>(crates: &[String]) -> anyhow::Result<impl Layer<S>>
+fn startup_debug<S>(crates: &[String], json: bool) -> anyhow::Result<impl Layer<S>>
 where
     S: Subscriber + for<'span> LookupSpan<'span>,
 {
     let targets: Targets = directives(LogLevel::Debug, crates).parse()?;
     let buffering = FilterFn::new(|metadata| *metadata.level() == Level::DEBUG && BUFFERING.load(Ordering::Relaxed));
-    Ok(StartupDebug.with_filter(targets.and(buffering)))
+    Ok(StartupDebug { json }.with_filter(targets.and(buffering)))
 }
 
 /// Keeps the debug lines, as the log would write them.
-struct StartupDebug;
+struct StartupDebug {
+    json: bool,
+}
 
 impl<S: Subscriber + for<'span> LookupSpan<'span>> Layer<S> for StartupDebug {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        let mut line =
-            format!("{} DEBUG {}: ", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ"), event.metadata().target());
-        event.record(&mut LineVisitor(&mut line));
+        let line = if self.json {
+            json_line(Level::DEBUG, event.metadata().target(), event)
+        } else {
+            let mut line = format!(
+                "{} DEBUG {}: ",
+                chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ"),
+                event.metadata().target()
+            );
+            event.record(&mut LineVisitor(&mut line));
+            line
+        };
         // Lines made while the level is being set are dropped with the rest.
         if BUFFERING.load(Ordering::Relaxed) {
             STARTUP_LINES.lock().push(line);
@@ -269,8 +373,8 @@ mod tests {
         assert!(EnvFilter::try_new(directives(LogLevel::Off, &crates)).is_ok());
     }
 
-    #[test]
-    fn lines_leave_out_the_spans() {
+    /// The line `LineFormat` writes of a warning in a span.
+    fn formatted(json: bool) -> String {
         #[derive(Clone, Default)]
         struct Output(std::sync::Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Output {
@@ -285,24 +389,44 @@ mod tests {
         let output = Output::default();
         let writer = output.clone();
         let layer = tracing_subscriber::fmt::layer()
-            .event_format(LineFormat)
+            .event_format(LineFormat { json })
             .with_ansi(false)
             .with_writer(move || writer.clone());
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
             let span = tracing::info_span!("crawlee.crawler.runRequestHandler", url.full = "https://example.com");
             let _entered = span.enter();
-            tracing::warn!(target: "my_actor", count = 3, "Scraped {} results", 10);
+            tracing::warn!(target: "my_actor", count = 3, url = "https://a.com", "Scraped {} results", 10);
         });
-        let line = String::from_utf8(output.0.lock().clone()).unwrap();
-        assert!(line.ends_with("  WARN my_actor: Scraped 10 results count=3\n"), "{line}");
+        String::from_utf8(output.0.lock().clone()).unwrap()
+    }
+
+    #[test]
+    fn lines_leave_out_the_spans() {
+        let line = formatted(false);
+        assert!(line.ends_with("  WARN my_actor: Scraped 10 results count=3 url=\"https://a.com\"\n"), "{line}");
         assert!(!line.contains("crawlee.crawler") && !line.contains("example.com"), "{line}");
         let time = line.split(' ').next().unwrap();
         assert!(chrono::DateTime::parse_from_rfc3339(time).is_ok(), "{line}");
     }
 
+    /// As `LoggerJson` of JS: the time, the level, the message after its prefix, then the data.
+    #[test]
+    fn json_lines_are_those_of_js() {
+        let line = formatted(true);
+        let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let keys: Vec<&String> = record.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["time", "level", "msg", "count", "url"], "{line}");
+        assert_eq!(record["level"], "WARNING");
+        assert_eq!(record["msg"], "my_actor: Scraped 10 results");
+        assert_eq!(record["count"], 3);
+        assert_eq!(record["url"], "https://a.com");
+        assert!(chrono::DateTime::parse_from_rfc3339(record["time"].as_str().unwrap()).is_ok(), "{line}");
+        assert!(!line.contains("crawlee.crawler"), "{line}");
+    }
+
     #[test]
     fn keeps_the_debug_lines_of_the_crates_until_the_level_is_set() {
-        let layer = startup_debug(&["kept".to_owned()]).unwrap();
+        let layer = startup_debug(&["kept".to_owned()], false).unwrap();
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
             BUFFERING.store(true, Ordering::Relaxed);
             tracing::debug!(target: "kept", count = 3, "API call");

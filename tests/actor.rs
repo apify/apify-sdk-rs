@@ -153,6 +153,8 @@ async fn fail_exits_with_1_or_the_code_given() {
     let dir = tempfile::tempdir().unwrap();
     assert_exit(&run_child("fail-default", &platform_env(&api, None), dir.path()).await, 1);
     assert_exit(&run_child("fail-code", &platform_env(&api, None), dir.path()).await, 3);
+    // As `fail({ exitCode: 0 })` in JS.
+    assert_exit(&run_child("fail-zero", &platform_env(&api, None), dir.path()).await, 0);
 }
 
 /// `Actor::init` and `exit` without `Actor::main`, and the functions of the Actor in between.
@@ -1633,9 +1635,13 @@ fn run_scenario(scenario: String) {
                 Actor::set_status_message_in_background("Scraper finished", apify::StatusMessageOptions::default());
                 Actor::exit(apify::ExitOptions::default()).await;
             }
-            "fail-default" | "fail-code" => {
+            "fail-default" | "fail-code" | "fail-zero" => {
                 Actor::init(apify::InitOptions::default()).await.unwrap();
-                let exit_code = if scenario == "fail-code" { 3 } else { apify::exit_codes::SUCCESS };
+                let exit_code = match scenario.as_str() {
+                    "fail-code" => Some(3),
+                    "fail-zero" => Some(apify::exit_codes::SUCCESS),
+                    _ => None,
+                };
                 Actor::fail(apify::ExitOptions { exit_code, ..apify::ExitOptions::default() }).await;
             }
             "status-local" => {
@@ -1717,7 +1723,7 @@ fn run_scenario(scenario: String) {
                 });
                 // Without the process exit, the teardown's own deadline returns from `exit`.
                 let options = apify::ExitOptions {
-                    exit_code: 7,
+                    exit_code: Some(7),
                     timeout: Duration::from_secs(1),
                     exit: blocking,
                     ..apify::ExitOptions::default()
@@ -1732,7 +1738,7 @@ fn run_scenario(scenario: String) {
                 let torn_down = apify::ExitOptions { exit: false, ..apify::ExitOptions::message("Torn down") };
                 Actor::exit(torn_down).await;
                 println!("RETURNED FROM EXIT");
-                Actor::exit(apify::ExitOptions { exit_code: 4, ..apify::ExitOptions::default() }).await;
+                Actor::exit(apify::ExitOptions { exit_code: Some(4), ..apify::ExitOptions::default() }).await;
                 unreachable!("exited");
             }
             "exit-concurrent" => {
@@ -1742,7 +1748,7 @@ fn run_scenario(scenario: String) {
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         println!("EXIT LISTENER DONE");
                     });
-                    tokio::spawn(Actor::exit(apify::ExitOptions { exit_code: 3, ..apify::ExitOptions::message("First") }));
+                    tokio::spawn(Actor::exit(apify::ExitOptions { exit_code: Some(3), ..apify::ExitOptions::message("First") }));
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     Ok(())
                 })

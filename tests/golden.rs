@@ -136,7 +136,16 @@ async fn proxy_urls() {
         let mut options: ProxyConfigurationOptions = serde_json::from_value(case["options"].clone()).unwrap();
         options.check_access = Some(false);
         let proxy = ProxyConfiguration::new(&configuration, &client, options).await.unwrap().unwrap();
-        let url = proxy.url_for_session(case["sessionId"].as_str().unwrap()).unwrap();
+        // `composeDefaultUrl(sessionId)` is internal: a new URL, with its random session id
+        // replaced by the case's.
+        let mut url = url::Url::parse(&proxy.new_url().await.unwrap().unwrap()).unwrap();
+        let session = format!("session-{}", case["sessionId"].as_str().unwrap());
+        let username: Vec<&str> = url
+            .username()
+            .split(',')
+            .map(|part| if part.starts_with("session-") { session.as_str() } else { part })
+            .collect();
+        url.set_username(&username.join(",")).unwrap();
         assert_eq!(url.as_str().trim_end_matches('/'), case["expected"], "{}", case["options"]);
     }
 }

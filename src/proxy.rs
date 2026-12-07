@@ -295,11 +295,6 @@ impl ProxyConfiguration {
         }
     }
 
-    /// The Apify Proxy URL of the proxy session `session_id`; `None` for custom proxies.
-    pub fn url_for_session(&self, session_id: &str) -> Option<Url> {
-        matches!(self.kind, Kind::Apify { .. }).then(|| self.apify_url(session_id))
-    }
-
     fn apify_url(&self, session_id: &str) -> Url {
         self.apify_url_with_username(&self.username(session_id))
     }

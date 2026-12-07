@@ -167,19 +167,25 @@ impl Actor {
     }
 
     /// Starts an Actor or a task (`kind`) and records its run.
+    /// Starts a run. `request_timeout` replaces the client's timeout of the start request.
     async fn start_run<T: Serialize>(
         kind: &'static str,
         id: &str,
         input: Option<&T>,
         options: &CallOptions,
+        request_timeout: Option<apify_client::Timeout>,
     ) -> ApifyClientResult<ActorRun> {
         let custom_client = options.token.as_deref().map(Self::new_client);
         let client = custom_client.as_ref().unwrap_or(Self::client());
         let start = Self::start_options(options);
         let start_once = move |start: ActorStartOptions| async move {
-            match kind {
-                "task" => client.task(id).start(input, task_start_options(start)).await,
-                _ => client.actor(id).start(input, start).await,
+            match (kind, request_timeout) {
+                ("task", Some(timeout)) => {
+                    client.task(id).with_timeout(timeout).start(input, task_start_options(start)).await
+                }
+                ("task", None) => client.task(id).start(input, task_start_options(start)).await,
+                (_, Some(timeout)) => client.actor(id).with_timeout(timeout).start(input, start).await,
+                (_, None) => client.actor(id).start(input, start).await,
             }
         };
         let start_new = || async move {
@@ -202,7 +208,8 @@ impl Actor {
     ) -> ApifyClientResult<ActorRun> {
         let client = Self::client_for(options.token.as_deref());
         let wait = options.wait.map(|wait| wait.as_secs() as i64);
-        let run = Self::start_run(kind, id, input, &options).await?;
+        // As JS's `timeoutSecs: 'noTimeout'`: a start that takes long is waited for.
+        let run = Self::start_run(kind, id, input, &options, Some(apify_client::Timeout::NoTimeout)).await?;
         let streamed_log = match options.log {
             RunLog::Redirect => {
                 let token = options.token.as_deref().or(Self::configuration().token.as_deref());
@@ -243,7 +250,7 @@ impl Actor {
         input: Option<&T>,
         options: CallOptions,
     ) -> ApifyClientResult<ActorRun> {
-        Self::start_run("actor", actor_id, input, &options).await
+        Self::start_run("actor", actor_id, input, &options, None).await
     }
 
     /// Runs a task, with `input` overriding the task's input, and waits for the run to finish.
@@ -262,7 +269,7 @@ impl Actor {
         input: Option<&T>,
         options: CallOptions,
     ) -> ApifyClientResult<ActorRun> {
-        Self::start_run("task", task_id, input, &options).await
+        Self::start_run("task", task_id, input, &options, None).await
     }
 
     /// Resurrects a finished run (`SUCCEEDED`, `FAILED`, `ABORTED` or `TIMED-OUT`): it goes back

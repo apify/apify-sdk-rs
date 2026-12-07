@@ -115,30 +115,16 @@ These differences exist to make runs cheaper or faster.
   progress returns at once, and the process lives on until the first one ends it. Here returning
   could end `main` and drop the tokio runtime mid-teardown, so the second call waits instead (for
   ever, when the first one exits the process).
-- **`fail` cannot exit with code 0.** `ExitOptions::exit_code` has no "not set" value, so `fail`
-  takes 0 (the default) as not set and exits with 1; the JS SDK's `fail({ exitCode: 0 })` exits
-  with 0.
 - **The Actor's functions panic before `Actor::init()`.** Calling them first is a bug in the code;
   the JS SDK warns and continues with an uninitialized Actor, and a later `init()` throws when the
   call opened a storage. `Actor::on` and `Actor::off` are the
   exception: as in JS, listeners added before `init` are queued and attached by it.
-- **Pushes that handle the rejections of the dataset's schema (extra).** When a dataset's schema
-  rejects items, the platform stores none of the request's items, and `pushData` fails (as
-  `push_data` does). `Actor::push_data_with` and the buffered pushes handle the rejected items as
-  the push asks (`OnInvalidItems`): given back in `PushResult::invalid_items` (with their index
-  in the push and the platform's validation errors), repaired with the rules of
-  `pushDataWithSchemaRepair` of `@apify/actor-utils` (logged; the items that cannot be repaired
-  are given back), or dropped (logged). The other items are stored and charged; rejected items
-  are not charged.
 - **A charge count cannot be negative.** `ChargeOptions::count` is a `u64`. A count of 0 is
   ignored as JS ignores a non-positive one: nothing is sent or counted, and its idempotency key
   is not kept.
 - **Shared request queues can prolong locks.** `extend_request_processing_time` prolongs the
   platform lock of a request in progress; the JS SDK never prolongs locks.
 
-- **A redirected log chunk without a newline waits for the rest of its line.** The JS
-  `StreamedLog` logs such a chunk without its last character, which looks like a bug; here the
-  line is logged once it is complete (or when the stream ends).
 - **`CallOptions::start` still has `max_items`.** JS v4 removed `maxItems` from the run options.
   Here the field belongs to the API client's `ActorStartOptions`, so it stays, and the docs point
   to `max_total_charge_usd`.
@@ -222,11 +208,22 @@ These follow from Rust's types, or keep the API idiomatic where JS's shape would
 
 ## Extras
 
-- **Several events per pushed item.** `Actor::push_data_and_charge_events` charges each item
-  with each of several events, as many items as the budget allows for all of them; JS charges
-  one event per push.
+- **Pushes that handle the rejections of the dataset's schema.** When a dataset's schema rejects
+  items, the platform stores none of the request's items, and `pushData` fails (as `push_data`
+  does). `Actor::push_data_with` and the buffered pushes handle the rejected items as the push
+  asks (`OnInvalidItems`): given back in `PushResult::invalid_items` (with their index in the push
+  and the platform's validation errors), repaired with the rules of `pushDataWithSchemaRepair`
+  (logged; the items that cannot be repaired are given back), or dropped (logged). The other items
+  are stored and charged; rejected items are not charged. In JS, this is the separate library
+  `@apify/actor-utils`.
+- **Several events per pushed item.** `Actor::push_data_and_charge_events` charges each pushed
+  item with each of several events in one call, and stores as many items as the budget allows
+  for all of their events together. JS charges one event per push; charging the others separately
+  afterwards cannot keep the items and their charges within one budget.
+- **Starts that wait for capacity.** With `CallOptions::wait_for_capacity`, a start the platform
+  refuses for lack of memory or Actor jobs on the account waits and is tried again, as
+  `apify-orchestrator` does, instead of failing. The starts with this option go one at a time.
+  It is off by default.
 - **Requests added as handled stay handled.** A request added with `handled_at` set does not
   enter the local head, and counts as handled in the queue's counters, as the platform counts it.
-- **More accessors.** `Actor::exit_options()` (the options of the exit in progress, for its
-  listeners), `Actor::services()`, `Actor::events()`, `ProxyConfiguration::url_for_session` and
-  debug logs of each API call have no JS counterpart.
+- **Debug logs of each API call** have no JS counterpart.

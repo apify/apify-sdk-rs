@@ -16,8 +16,15 @@ use tokio::task::JoinHandle;
 /// The first pause before reopening a log stream that ended empty (the run has not logged yet).
 const EMPTY_LOG_STREAM_RETRY: Duration = Duration::from_millis(500);
 const EMPTY_LOG_STREAM_MAX_RETRY: Duration = Duration::from_secs(5);
+/// The pause before reopening a log stream that broke off before its end. A stream that carried
+/// no data for several minutes is cut off though the run goes on.
+const BROKEN_LOG_STREAM_REOPEN: Duration = Duration::from_secs(1);
 /// How long [`StreamedLog::stop`] waits for lines in flight before cutting the stream.
 const STOP_GRACE: Duration = Duration::from_secs(1);
+/// The retries of a log request that failed in transport, with a rate limit or a server error,
+/// and the pause before the first one, doubled for each next one: the API client's defaults.
+const MAX_RETRIES: u32 = 8;
+const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// The timestamp each message of a log starts with.
 static MESSAGE_MARKER: LazyLock<Regex> =
@@ -37,9 +44,31 @@ struct Redirect {
     prefix: String,
     /// Older messages are skipped (a resumed run's log was redirected before).
     since: Option<DateTime<Utc>>,
+    /// The timestamp of the last redirected message, and how many redirected messages carry it.
+    last_redirected: Option<(DateTime<Utc>, usize)>,
+    /// A reopened stream replays the log from its start: the messages before this timestamp, and
+    /// the given number of messages at it, were redirected already.
+    replayed_until: Option<(DateTime<Utc>, usize)>,
+    /// Whether any stream delivered data.
+    received_data: bool,
+    /// The messages logged, for the tests.
+    #[cfg(test)]
+    logged: Vec<String>,
 }
 
 impl Redirect {
+    fn new(prefix: String, since: Option<DateTime<Utc>>) -> Self {
+        Redirect {
+            prefix,
+            since,
+            last_redirected: None,
+            replayed_until: None,
+            received_data: false,
+            #[cfg(test)]
+            logged: Vec::new(),
+        }
+    }
+
     /// The messages of complete log lines: each starts with a timestamp, and runs until the next
     /// one. Text before the first timestamp is dropped, as in JS.
     fn messages(&self, text: &str) -> Vec<String> {
@@ -49,7 +78,7 @@ impl Redirect {
             let marker = captures.get(1).expect("a marker");
             let end = markers.get(index + 1).map_or(text.len(), |next| next.get(0).expect("a match").start());
             if let Some(since) = self.since
-                && DateTime::parse_from_rfc3339(marker.as_str()).is_ok_and(|time| time < since)
+                && timestamp(marker.as_str()).is_some_and(|time| time < since)
             {
                 continue;
             }
@@ -58,35 +87,75 @@ impl Redirect {
         messages
     }
 
-    fn log(&self, text: &str) {
+    fn log(&mut self, text: &str) {
         for message in self.messages(text) {
+            let time = message.get(..24).and_then(timestamp);
+            if time.is_some_and(|time| self.is_replayed(time)) {
+                continue;
+            }
             // The original level is unknown: all messages are logged at info, as in JS.
             tracing::info!("{}{message}", self.prefix);
+            #[cfg(test)]
+            self.logged.push(message.clone());
+            if let Some(time) = time {
+                self.remember_redirected(time);
+            }
         }
+    }
+
+    /// Whether a message of a reopened stream was redirected before the stream was reopened.
+    fn is_replayed(&mut self, time: DateTime<Utc>) -> bool {
+        let Some((until, skip)) = &mut self.replayed_until else { return false };
+        if time < *until {
+            return true;
+        }
+        if time == *until && *skip > 0 {
+            *skip -= 1;
+            return true;
+        }
+        self.replayed_until = None;
+        false
+    }
+
+    fn remember_redirected(&mut self, time: DateTime<Utc>) {
+        match &mut self.last_redirected {
+            Some((last, count)) if *last == time => *count += 1,
+            last => *last = Some((time, 1)),
+        }
+    }
+
+    /// Makes the reopened stream redirect only the messages after the last redirected one: the
+    /// API cannot continue a log stream from a given point.
+    fn prepare_reopen(&mut self) {
+        self.replayed_until = self.last_redirected;
+    }
+
+    /// Whether the current stream got at least as far as the stream before it.
+    fn replay_caught_up(&self) -> bool {
+        self.replayed_until.is_none_or(|(_, skip)| skip == 0)
     }
 
     /// Logs the complete lines of `remainder` and `chunk`, and returns the incomplete rest.
-    fn chunk(&self, remainder: Option<Vec<u8>>, chunk: &[u8]) -> Vec<u8> {
-        let mut buffer = remainder.unwrap_or_default();
-        buffer.extend_from_slice(chunk);
-        match buffer.iter().rposition(|&byte| byte == b'\n') {
+    fn chunk(&mut self, mut remainder: Vec<u8>, chunk: &[u8]) -> Vec<u8> {
+        remainder.extend_from_slice(chunk);
+        match remainder.iter().rposition(|&byte| byte == b'\n') {
             Some(end) => {
-                let rest = buffer.split_off(end);
-                self.log(&String::from_utf8_lossy(&buffer));
+                let rest = remainder.split_off(end);
+                self.log(&String::from_utf8_lossy(&remainder));
                 rest
             }
-            None => buffer,
+            None => remainder,
         }
     }
 
-    /// Logs what is left when the log ends: maybe the last line, without an end of line.
-    fn flush(&self, remainder: &[u8]) {
-        let message = String::from_utf8_lossy(remainder);
-        let message = message.trim();
-        if !message.is_empty() {
-            tracing::info!("{}{message}", self.prefix);
-        }
+    /// Logs what is left when a stream ends: maybe the last message, without an end of line.
+    fn flush(&mut self, remainder: &[u8]) {
+        self.log(&String::from_utf8_lossy(remainder));
     }
+}
+
+fn timestamp(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text).ok().map(|time| time.with_timezone(&Utc))
 }
 
 /// Where the log is read.
@@ -98,14 +167,35 @@ struct Source {
 }
 
 impl Source {
-    async fn get(&self, stream: bool) -> Result<reqwest::Response, String> {
+    /// The log, streamed or whole; `None` when the API does not have it. Transport errors, rate
+    /// limits and server errors are retried, as the API client retries them.
+    async fn get(&self, stream: bool) -> Result<Option<reqwest::Response>, String> {
         let query = if stream { "?stream=1&raw=1" } else { "?raw=1" };
-        let mut request = self.http.get(format!("{}{query}", self.url)).header("User-Agent", &self.user_agent);
-        if let Some(token) = &self.token {
-            request = request.header("Authorization", format!("Bearer {token}"));
+        let mut delay = FIRST_RETRY_DELAY;
+        for attempt in 0..=MAX_RETRIES {
+            let mut request = self.http.get(format!("{}{query}", self.url)).header("User-Agent", &self.user_agent);
+            if let Some(token) = &self.token {
+                request = request.header("Authorization", format!("Bearer {token}"));
+            }
+            let (error, retryable) = match request.send().await {
+                Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => return Ok(None),
+                Ok(response) => match response.error_for_status() {
+                    Ok(response) => return Ok(Some(response)),
+                    Err(err) => {
+                        let status = err.status().expect("an error status");
+                        let retryable = status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                        (err.to_string(), retryable)
+                    }
+                },
+                Err(err) => (err.to_string(), !err.is_builder()),
+            };
+            if !retryable || attempt == MAX_RETRIES {
+                return Err(error);
+            }
+            tokio::time::sleep(delay).await;
+            delay *= 2;
         }
-        let response = request.send().await.map_err(|err| err.to_string())?;
-        response.error_for_status().map_err(|err| err.to_string())
+        unreachable!("the last attempt returns")
     }
 }
 
@@ -122,14 +212,22 @@ fn stopping(phase: &watch::Receiver<Phase>) -> bool {
     !is(phase, Phase::Running) || phase.has_changed().is_err()
 }
 
-/// Reads an open log stream until it ends, is stopped or cut. Returns the incomplete rest, or
-/// `None` when no chunk arrived.
+/// How reading a stream ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Read {
+    Ended,
+    /// It broke off, and has to be opened again.
+    BrokeOff,
+}
+
+/// Redirects an open log stream until it ends, breaks off, or is stopped or cut.
 async fn read(
-    redirect: &Redirect,
+    redirect: &mut Redirect,
     mut response: reqwest::Response,
     phase: &mut watch::Receiver<Phase>,
-) -> Result<Option<Vec<u8>>, String> {
-    let mut remainder = None;
+) -> Result<Read, String> {
+    // A chunk may end in the middle of a line. The incomplete rest waits here for the next chunk.
+    let mut remainder = Vec::new();
     loop {
         let chunk = tokio::select! {
             chunk = response.chunk() => chunk,
@@ -137,52 +235,85 @@ async fn read(
             () = reached(phase, Phase::Aborted) => break,
         };
         match chunk {
-            Ok(Some(chunk)) => remainder = Some(redirect.chunk(remainder, &chunk)),
+            Ok(Some(chunk)) => {
+                redirect.received_data |= !chunk.is_empty();
+                remainder = redirect.chunk(remainder, &chunk);
+            }
             Ok(None) => break,
             Err(_) if is(phase, Phase::Aborted) => break,
+            // A stream that carried data and broke off is reopened. reqwest reports a body cut
+            // off in transport as a decoding error, so every error of a body read counts.
+            Err(err) if redirect.received_data && !stopping(phase) => {
+                if redirect.replay_caught_up() {
+                    tracing::debug!("Log stream broke off, reopening it: {err}");
+                    redirect.prepare_reopen();
+                    return Ok(Read::BrokeOff);
+                }
+                tracing::warn!(
+                    "Log redirection stopped: the reopened log stream broke off again before it reached the last \
+                     redirected line: {err}"
+                );
+                break;
+            }
             Err(err) => return Err(err.to_string()),
         }
         if stopping(phase) {
             break;
         }
     }
-    Ok(remainder)
+    // Maybe it is incomplete, maybe it is the last message without an end of line.
+    redirect.flush(&remainder);
+    Ok(Read::Ended)
 }
 
-async fn redirect_log(source: Source, redirect: Redirect, mut phase: watch::Receiver<Phase>) -> Result<(), String> {
-    let mut remainder = None;
+/// The API serves the log of a run that has not logged yet as a stream that ends at once, so it is
+/// reopened until the first bytes arrive. A stream that broke off after it delivered data is
+/// reopened too. A stream that ends without an error after delivering data carried the whole log
+/// of a finished run. Stopped before any data arrived, the log is read in one request.
+async fn redirect_log(
+    source: Source,
+    redirect: &mut Redirect,
+    mut phase: watch::Receiver<Phase>,
+) -> Result<(), String> {
     let mut retry = EMPTY_LOG_STREAM_RETRY;
-    // The API serves the log of a run that has not logged yet as a stream that ends at once, so it
-    // is reopened until the first bytes arrive. Stopped before that, the log is read in one request.
-    while remainder.is_none() {
-        if stopping(&phase) {
-            let log = source.get(false).await?.bytes().await.map_err(|err| err.to_string())?;
-            remainder = Some(redirect.chunk(None, &log));
-            break;
-        }
+    while !stopping(&phase) {
         let response = tokio::select! {
             response = source.get(true) => match response {
-                Ok(response) => response,
-                // Stopped while connecting: read the log in one request.
-                Err(_) if stopping(&phase) => continue,
+                Ok(Some(response)) => response,
+                Ok(None) => return Ok(()),
+                // Stopped while connecting.
+                Err(_) if stopping(&phase) => break,
                 Err(err) => return Err(err),
             },
-            () = reached(&mut phase, Phase::Aborted) => continue,
+            () = reached(&mut phase, Phase::Aborted) => break,
         };
         // A stream opened during the stop would be cut after its first chunk.
         if stopping(&phase) {
-            continue;
+            break;
         }
-        remainder = read(&redirect, response, &mut phase).await?;
-        if remainder.is_none() {
-            tokio::select! {
-                () = tokio::time::sleep(retry) => {}
-                () = reached(&mut phase, Phase::Stopping) => {}
-            }
+        let read = read(redirect, response, &mut phase).await?;
+        if redirect.received_data && read == Read::Ended {
+            return Ok(());
+        }
+        let pause = if redirect.received_data {
+            BROKEN_LOG_STREAM_REOPEN
+        } else {
+            let pause = retry;
             retry = (retry * 2).min(EMPTY_LOG_STREAM_MAX_RETRY);
+            pause
+        };
+        tokio::select! {
+            () = tokio::time::sleep(pause) => {}
+            () = reached(&mut phase, Phase::Stopping) => {}
         }
     }
-    redirect.flush(&remainder.unwrap_or_default());
+    if !redirect.received_data
+        && let Some(response) = source.get(false).await?
+    {
+        let log = response.bytes().await.map_err(|err| err.to_string())?;
+        let rest = redirect.chunk(Vec::new(), &log);
+        redirect.flush(&rest);
+    }
     Ok(())
 }
 
@@ -212,7 +343,7 @@ impl StreamedLog {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        let redirect = Redirect { prefix: format!("{name} -> "), since };
+        let mut redirect = Redirect::new(format!("{name} -> "), since);
         let source = Source {
             http: reqwest::Client::new(),
             url: format!("{}/actor-runs/{run_id}/log", client.api_base_url()),
@@ -222,7 +353,7 @@ impl StreamedLog {
         let (phase, receiver) = watch::channel(Phase::Running);
         let task = tokio::spawn(async move {
             let aborted = receiver.clone();
-            if let Err(err) = redirect_log(source, redirect, receiver).await
+            if let Err(err) = redirect_log(source, &mut redirect, receiver).await
                 && !is(&aborted, Phase::Aborted)
             {
                 tracing::warn!("Log redirection stopped due to error: {err}");
@@ -249,22 +380,60 @@ mod tests {
     #[test]
     fn messages_start_at_timestamps_and_skip_older_ones() {
         let log = "partial line\n2026-01-01T00:00:00.000Z first\n  continued\n2026-01-01T00:00:02.000Z second\n";
-        let redirect = Redirect { prefix: String::new(), since: None };
+        let redirect = Redirect::new(String::new(), None);
         assert_eq!(
             redirect.messages(log),
             ["2026-01-01T00:00:00.000Z first\n  continued", "2026-01-01T00:00:02.000Z second"]
         );
         let since = DateTime::parse_from_rfc3339("2026-01-01T00:00:01Z").unwrap().with_timezone(&Utc);
-        let redirect = Redirect { prefix: String::new(), since: Some(since) };
+        let redirect = Redirect::new(String::new(), Some(since));
         assert_eq!(redirect.messages(log), ["2026-01-01T00:00:02.000Z second"]);
+    }
+
+    /// The messages `redirect_log` logs, from a server that answers the requests in turn.
+    async fn redirected(answers: Vec<&'static [u8]>) -> Vec<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/log", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for answer in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = socket.read(&mut request).await.unwrap();
+                socket.write_all(answer).await.unwrap();
+                // Dropping the socket cuts a stream whose last chunk was not sent.
+            }
+        });
+        let source = Source { http: reqwest::Client::new(), url, token: None, user_agent: "test".into() };
+        let mut redirect = Redirect::new(String::new(), None);
+        let (_phase, receiver) = watch::channel(Phase::Running);
+        redirect_log(source, &mut redirect, receiver).await.unwrap();
+        server.await.unwrap();
+        redirect.logged
+    }
+
+    /// As `StreamedLog` of apify-client 3: a failed request is retried, and a stream that broke
+    /// off is reopened, without repeating the messages it redirected.
+    #[tokio::test]
+    async fn a_broken_stream_is_reopened_without_repeating_lines() {
+        let unavailable: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let broken: &[u8] = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n\
+            36\r\n2026-01-01T00:00:00.000Z a\n2026-01-01T00:00:00.000Z b\n\r\n";
+        let whole: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 80\r\nconnection: close\r\n\r\n\
+            2026-01-01T00:00:00.000Z a\n2026-01-01T00:00:00.000Z b\n2026-01-01T00:00:01.000Z c";
+        assert_eq!(
+            redirected(vec![unavailable, broken, whole]).await,
+            ["2026-01-01T00:00:00.000Z a", "2026-01-01T00:00:00.000Z b", "2026-01-01T00:00:01.000Z c"]
+        );
     }
 
     #[test]
     fn chunks_keep_the_incomplete_last_line() {
-        let redirect = Redirect { prefix: String::new(), since: None };
-        let rest = redirect.chunk(None, b"2026-01-01T00:00:00.000Z one\n2026-01-01T00:00:01.000Z tw");
+        let mut redirect = Redirect::new(String::new(), None);
+        let rest = redirect.chunk(Vec::new(), b"2026-01-01T00:00:00.000Z one\n2026-01-01T00:00:01.000Z tw");
         assert_eq!(rest, b"\n2026-01-01T00:00:01.000Z tw");
-        let rest = redirect.chunk(Some(rest), b"o");
+        let rest = redirect.chunk(rest, b"o");
         assert_eq!(rest, b"\n2026-01-01T00:00:01.000Z two");
     }
 }

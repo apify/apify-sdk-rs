@@ -119,7 +119,8 @@ impl Default for InitOptions {
 pub struct ExitOptions {
     /// The last status message of the run.
     pub status_message: Option<String>,
-    pub exit_code: i32,
+    /// The exit code of the process. `None` is 0 for [`Actor::exit`] and 1 for [`Actor::fail`].
+    pub exit_code: Option<i32>,
     /// End the process. With `false`, `exit` only tears the Actor down and returns.
     pub exit: bool,
     /// How long to wait for event listeners and storages before exiting anyway. Default 30 s.
@@ -147,7 +148,7 @@ impl ExitOptions {
     fn to_event_options(&self) -> crawlee::core::ExitOptions {
         crawlee::core::ExitOptions {
             status_message: self.status_message.clone(),
-            exit_code: self.exit_code,
+            exit_code: self.code(),
             exit: self.exit,
             timeout: self.timeout,
         }
@@ -156,18 +157,18 @@ impl ExitOptions {
 
 impl Default for ExitOptions {
     fn default() -> Self {
-        ExitOptions {
-            status_message: None,
-            exit_code: exit_codes::SUCCESS,
-            exit: true,
-            timeout: Duration::from_secs(30),
-        }
+        ExitOptions { status_message: None, exit_code: None, exit: true, timeout: Duration::from_secs(30) }
     }
 }
 
 impl ExitOptions {
     pub fn message(message: impl Into<String>) -> Self {
         ExitOptions { status_message: Some(message.into()), ..ExitOptions::default() }
+    }
+
+    /// The exit code `exit` ends the process with.
+    fn code(&self) -> i32 {
+        self.exit_code.unwrap_or(exit_codes::SUCCESS)
     }
 }
 
@@ -209,8 +210,6 @@ struct Inner {
     rebooting: AtomicBool,
     handlers: Mutex<Handlers>,
     websocket: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// The options of the exit in progress.
-    exit_options: Mutex<Option<ExitOptions>>,
     status_messages: StatusMessages,
     child_runs: ChildRunTracker,
     push_buffer: Arc<PushBuffer>,
@@ -343,7 +342,7 @@ impl Actor {
             Ok(Ok(())) => Self::exit(exit).await,
             Ok(Err(err)) => {
                 tracing::error!("{err:?}");
-                Self::exit(ExitOptions { exit_code: exit_codes::ERROR_USER_FUNCTION_THREW, ..exit }).await;
+                Self::exit(ExitOptions { exit_code: Some(exit_codes::ERROR_USER_FUNCTION_THREW), ..exit }).await;
             }
             Err(panic) => {
                 let message = panic
@@ -352,7 +351,7 @@ impl Actor {
                     .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                     .unwrap_or("Box<dyn Any>");
                 tracing::error!("The user function panicked: {message}");
-                Self::exit(ExitOptions { exit_code: exit_codes::ERROR_USER_FUNCTION_THREW, ..exit }).await;
+                Self::exit(ExitOptions { exit_code: Some(exit_codes::ERROR_USER_FUNCTION_THREW), ..exit }).await;
             }
         }
     }
@@ -458,7 +457,6 @@ impl Actor {
             rebooting: AtomicBool::new(false),
             handlers: Mutex::default(),
             websocket: Mutex::default(),
-            exit_options: Mutex::default(),
             status_messages: StatusMessages::default(),
             child_runs,
             push_buffer,
@@ -670,11 +668,6 @@ impl Actor {
         }
     }
 
-    /// The options of the [`exit`](Self::exit) in progress, for the listeners of [`EventKind::Exit`].
-    pub fn exit_options() -> Option<ExitOptions> {
-        state().exit_options.lock().clone()
-    }
-
     pub(crate) fn child_run_tracker() -> &'static ChildRunTracker {
         &state().child_runs
     }
@@ -723,12 +716,11 @@ impl Actor {
             websocket.abort();
         }
         tracing::debug!("Events closed in {} ms", started.elapsed().as_millis());
-        *state().exit_options.lock() = Some(options.clone());
         events.emit(Event::Exit(options.to_event_options()));
 
         if options.exit {
             // A thread of its own: the tokio runtime may be too busy to run a timer.
-            let (timeout, code) = (options.timeout, options.exit_code);
+            let (timeout, code) = (options.timeout, options.code());
             std::thread::spawn(move || {
                 std::thread::sleep(timeout);
                 tracing::error!("Exiting the Actor timed out after {} seconds", timeout.as_secs());
@@ -754,7 +746,7 @@ impl Actor {
             }
             tracing::debug!("Storage torn down and status messages set in {} ms", started.elapsed().as_millis());
             if let Some(message) = &options.status_message {
-                let level = Some(if options.exit_code > 0 { StatusLevel::Error } else { StatusLevel::Info });
+                let level = Some(if options.code() > 0 { StatusLevel::Error } else { StatusLevel::Info });
                 Self::set_status_message(message, StatusMessageOptions { is_terminal: true, level }).await;
             }
         };
@@ -765,15 +757,15 @@ impl Actor {
             );
         }
         if options.exit {
-            flush_and_exit(options.exit_code);
+            flush_and_exit(options.code());
         }
         state().exiting.send_replace(false);
         Self::child_run_tracker().reset_abort().await;
     }
 
-    /// [`exit`](Self::exit) with exit code 1, or the code of `options` when it is not 0.
+    /// [`exit`](Self::exit) with exit code 1, unless `options` set one.
     pub async fn fail(options: ExitOptions) {
-        let exit_code = if options.exit_code == exit_codes::SUCCESS { 1 } else { options.exit_code };
+        let exit_code = Some(options.exit_code.unwrap_or(1));
         Self::exit(ExitOptions { exit_code, ..options }).await;
     }
 

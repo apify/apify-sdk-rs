@@ -643,7 +643,7 @@ dependencies = [
 [[package]]
 name = "crawlee"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#6b825556608a7ec14826860f157984878dd4955b"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#41173fcbf0b46da0bec76684164dc813f07b950d"
 dependencies = [
  "crawlee-basic",
  "crawlee-core",
@@ -656,7 +656,7 @@ dependencies = [
 [[package]]
 name = "crawlee-basic"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#6b825556608a7ec14826860f157984878dd4955b"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#41173fcbf0b46da0bec76684164dc813f07b950d"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -688,13 +688,14 @@ dependencies = [
 [[package]]
 name = "crawlee-core"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#6b825556608a7ec14826860f157984878dd4955b"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#41173fcbf0b46da0bec76684164dc813f07b950d"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "crawlee-http-client",
  "crawlee-storage",
  "crawlee-utils",
  "fancy-regex",
@@ -719,7 +720,7 @@ dependencies = [
 [[package]]
 name = "crawlee-http"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#6b825556608a7ec14826860f157984878dd4955b"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#41173fcbf0b46da0bec76684164dc813f07b950d"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -751,7 +752,7 @@ dependencies = [
 [[package]]
 name = "crawlee-http-client"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#6b825556608a7ec14826860f157984878dd4955b"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#41173fcbf0b46da0bec76684164dc813f07b950d"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -792,7 +793,7 @@ dependencies = [
 [[package]]
 name = "crawlee-utils"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#6b825556608a7ec14826860f157984878dd4955b"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#41173fcbf0b46da0bec76684164dc813f07b950d"
 dependencies = [
  "chrono",
  "fancy-regex",

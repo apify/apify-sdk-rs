@@ -187,7 +187,8 @@ impl ApifyStorageBackend {
     pub fn with_token(configuration: Arc<Configuration>, token: Option<String>) -> Self {
         let rate_limits = RateLimitCounter::default();
         // Crawlers leave retries of failed API calls to the storage backend (JS #906).
-        let client = build_client(&configuration, token.as_deref(), rate_limits.clone(), Some(STORAGE_MAX_RETRIES));
+        let max_retries = configuration.storage_client_options.max_retries.unwrap_or(STORAGE_MAX_RETRIES);
+        let client = build_client(&configuration, token.as_deref(), rate_limits.clone(), Some(max_retries));
         // `publicBaseUrl` of the JS client: without the trailing slash, plus `/v2`.
         let public_base_url = format!("{}/v2", configuration.api_public_base_url.trim_end_matches('/'));
         // The platform issues a new run token on migration, reboot and resurrection, so the run's

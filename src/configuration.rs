@@ -10,6 +10,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 
+pub use crawlee::core::ConfigurationError;
+
 use crate::js::number::js_string_to_number;
 
 /// Settings of an Actor run. [`crawlee`](Self::crawlee) holds the crawlee-rs settings, resolved
@@ -107,6 +109,72 @@ pub struct Configuration {
     pub charged_event_counts: Option<String>,
     /// `ACTOR_STORAGES_JSON`: the storages of the Actor's schema, by alias.
     pub actor_storages_json: Option<String>,
+    /// `storageClientOptions` of `crawlee.json` (no variable, as in JS): options of the API clients
+    /// the SDK makes.
+    pub storage_client_options: StorageClientOptions,
+}
+
+/// Options of the API clients the SDK makes (`storageClientOptions` in JS, whose options the
+/// clients of `newClient` take). Unset options keep the client's defaults, except `max_retries`
+/// of the storages' client, which is 3.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageClientOptions {
+    /// `maxRetries`.
+    pub max_retries: Option<u32>,
+    /// `minDelayBetweenRetriesMillis`.
+    pub min_delay_between_retries: Option<Duration>,
+    /// `timeoutShortSecs`.
+    pub timeout_short: Option<Duration>,
+    /// `timeoutMediumSecs`.
+    pub timeout_medium: Option<Duration>,
+    /// `timeoutLongSecs`.
+    pub timeout_long: Option<Duration>,
+    /// `timeoutMaxSecs`.
+    pub timeout_max: Option<Duration>,
+    /// `headers`: sent with every request.
+    pub headers: Vec<(String, String)>,
+}
+
+impl StorageClientOptions {
+    /// The options of the JSON object of `crawlee.json`. Other keys are left out.
+    fn from_json(options: &Map<String, Value>) -> Result<Self, ConfigurationError> {
+        let invalid = |key: &str, expected| ConfigurationError {
+            name: format!("storageClientOptions.{key}"),
+            value: options.get(key).map(Value::to_string).unwrap_or_default(),
+            expected,
+        };
+        let number = |key: &str| -> Result<Option<f64>, ConfigurationError> {
+            match options.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => match value.as_f64().filter(|number| *number >= 0.0) {
+                    Some(number) => Ok(Some(number)),
+                    None => Err(invalid(key, "a number, not negative")),
+                },
+            }
+        };
+        let seconds = |key: &str| Ok::<_, ConfigurationError>(number(key)?.map(Duration::from_secs_f64));
+        let headers = match options.get("headers") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Object(headers)) => headers
+                .iter()
+                .map(|(name, value)| match value {
+                    Value::String(value) => Ok((name.clone(), value.clone())),
+                    _ => Err(invalid("headers", "an object of strings")),
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err(invalid("headers", "an object of strings")),
+        };
+        Ok(StorageClientOptions {
+            max_retries: number("maxRetries")?.map(|number| number as u32),
+            min_delay_between_retries: number("minDelayBetweenRetriesMillis")?
+                .map(|millis| Duration::from_secs_f64(millis / 1000.0)),
+            timeout_short: seconds("timeoutShortSecs")?,
+            timeout_medium: seconds("timeoutMediumSecs")?,
+            timeout_long: seconds("timeoutLongSecs")?,
+            timeout_max: seconds("timeoutMaxSecs")?,
+            headers,
+        })
+    }
 }
 
 impl Default for Configuration {
@@ -155,22 +223,29 @@ impl<E: Fn(&str) -> Option<String>> Sources<E> {
     }
 
     fn string(&self, names: &[&str], key: &str) -> Option<String> {
-        self.var(names).or_else(|| self.file_string(key))
+        self.named(names, key).map(|(_, value)| value)
+    }
+
+    /// The value with where it came from: the first variable set, else the file's key.
+    fn named(&self, names: &[&str], key: &str) -> Option<(String, String)> {
+        names
+            .iter()
+            .find_map(|name| {
+                (self.env)(name).filter(|value| !value.is_empty()).map(|value| ((*name).to_owned(), value))
+            })
+            .or_else(|| self.file_string(key).map(|value| (key.to_owned(), value)))
     }
 
     fn string_or(&self, names: &[&str], key: &str, default: &str) -> String {
         self.string(names, key).unwrap_or_else(|| default.to_owned())
     }
 
-    /// Unparsable dates are ignored with a warning, as numbers are (the JS SDK throws).
-    fn date(&self, names: &[&str], key: &str) -> Option<DateTime<Utc>> {
-        let value = self.string(names, key)?;
+    /// A date, as RFC 3339; one that does not parse is an error, as the JS SDK throws.
+    fn date(&self, names: &[&str], key: &str) -> Result<Option<DateTime<Utc>>, ConfigurationError> {
+        let Some((name, value)) = self.named(names, key) else { return Ok(None) };
         match DateTime::parse_from_rfc3339(value.trim()) {
-            Ok(date) => Some(date.with_timezone(&Utc)),
-            Err(_) => {
-                tracing::warn!("Ignoring the invalid value {value:?} of the '{key}' configuration option");
-                None
-            }
+            Ok(date) => Ok(Some(date.with_timezone(&Utc))),
+            Err(_) => Err(ConfigurationError { name, value: format!("{value:?}"), expected: "an RFC 3339 date" }),
         }
     }
 
@@ -184,23 +259,22 @@ impl<E: Fn(&str) -> Option<String>> Sources<E> {
         self.string(names, key).map_or(default, |value| parse_bool(&value))
     }
 
-    /// A number as JS's `Number(text)` reads it (`1.5`, `3e5`, `0x10`). Unparsable numbers, and
-    /// ones out of the range of the setting (a port over 65535), fall back to the default with a
-    /// warning (the JS SDK throws for the first).
-    fn number<T: FromJsNumber>(&self, names: &[&str], key: &str) -> Option<T> {
-        let value = self.string(names, key)?;
+    /// A number as JS's `Number(text)` reads it (`1.5`, `3e5`, `0x10`). One that does not parse
+    /// is an error, as the JS SDK throws; so is one out of the range of the setting (a port over
+    /// 65535).
+    fn number<T: FromJsNumber>(&self, names: &[&str], key: &str) -> Result<Option<T>, ConfigurationError> {
+        let Some((name, value)) = self.named(names, key) else { return Ok(None) };
         match T::from_js_number(js_string_to_number(&value)) {
-            Some(number) => Some(number),
-            None => {
-                tracing::warn!("Ignoring the invalid value {value:?} of the '{key}' configuration option");
-                None
-            }
+            Some(number) => Ok(Some(number)),
+            None => Err(ConfigurationError { name, value: format!("{value:?}"), expected: T::EXPECTED }),
         }
     }
 }
 
 /// A setting's type, from the number JS reads.
 trait FromJsNumber: Sized {
+    /// What the error of a value that is not one says is expected.
+    const EXPECTED: &'static str = "a number";
     fn from_js_number(number: f64) -> Option<Self>;
 }
 
@@ -219,6 +293,7 @@ impl FromJsNumber for u64 {
 
 /// Ports.
 impl FromJsNumber for u16 {
+    const EXPECTED: &'static str = "a port number, from 0 to 65535";
     fn from_js_number(number: f64) -> Option<Self> {
         let number = number.round();
         (0.0..=f64::from(u16::MAX)).contains(&number).then_some(number as u16)
@@ -227,12 +302,35 @@ impl FromJsNumber for u16 {
 
 impl Configuration {
     /// The configuration of this process: its environment variables and `./crawlee.json`.
+    ///
+    /// # Panics
+    ///
+    /// On a value the JS SDK rejects, as its `new Configuration()` throws. See
+    /// [`try_from_env`](Self::try_from_env).
     pub fn from_env() -> Self {
-        Configuration::from_sources(|name| std::env::var(name).ok(), std::fs::read_to_string("crawlee.json").ok())
+        Self::try_from_env().unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// [`from_env`](Self::from_env), returning an invalid value as an error.
+    pub fn try_from_env() -> Result<Self, ConfigurationError> {
+        Self::try_from_sources(|name| std::env::var(name).ok(), std::fs::read_to_string("crawlee.json").ok())
     }
 
     /// The configuration from the variables `env` returns and `file`, the text of a `crawlee.json`.
+    ///
+    /// # Panics
+    ///
+    /// On a value the JS SDK rejects. See [`try_from_sources`](Self::try_from_sources).
     pub fn from_sources(env: impl Fn(&str) -> Option<String>, file: Option<String>) -> Self {
+        Self::try_from_sources(env, file).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// [`from_sources`](Self::from_sources), returning an invalid value as an error: a number or
+    /// a date that does not parse, here or in the settings crawlee-rs reads.
+    pub fn try_from_sources(
+        env: impl Fn(&str) -> Option<String>,
+        file: Option<String>,
+    ) -> Result<Self, ConfigurationError> {
         // JSON5, with a leading byte order mark allowed, as crawlee-rs reads it (which warns when it
         // does not parse).
         let file_map = file
@@ -249,7 +347,7 @@ impl Configuration {
             names.push(name);
             sources.var(&names)
         };
-        let mut crawlee = crawlee::Configuration::from_sources(aliased_env, file);
+        let mut crawlee = crawlee::Configuration::try_from_sources(aliased_env, file)?;
 
         let is_at_home = sources.bool_or(&["APIFY_IS_AT_HOME"], "isAtHome", false);
         // The whole machine belongs to the Actor on the platform.
@@ -260,12 +358,12 @@ impl Configuration {
             crawlee.available_memory_ratio = 1.0;
         }
 
-        let max_total_charge_usd = match sources.number::<f64>(&["ACTOR_MAX_TOTAL_CHARGE_USD"], "maxTotalChargeUsd") {
+        let max_total_charge_usd = match sources.number::<f64>(&["ACTOR_MAX_TOTAL_CHARGE_USD"], "maxTotalChargeUsd")? {
             Some(value) if value != 0.0 => value,
             _ => f64::INFINITY,
         };
 
-        Configuration {
+        Ok(Configuration {
             crawlee,
             is_at_home,
             token: sources.string(&["APIFY_TOKEN"], "token"),
@@ -297,7 +395,9 @@ impl Configuration {
                 "INPUT",
             ),
             metamorph_after_sleep: Duration::from_millis(
-                sources.number(&["APIFY_METAMORPH_AFTER_SLEEP_MILLIS"], "metamorphAfterSleepMillis").unwrap_or(300_000),
+                sources
+                    .number(&["APIFY_METAMORPH_AFTER_SLEEP_MILLIS"], "metamorphAfterSleepMillis")?
+                    .unwrap_or(300_000),
             ),
             actor_events_ws_url: sources
                 .string(&["ACTOR_EVENTS_WEBSOCKET_URL", "APIFY_ACTOR_EVENTS_WS_URL"], "actorEventsWsUrl"),
@@ -309,23 +409,23 @@ impl Configuration {
             actor_build_tags: sources.list(&["ACTOR_BUILD_TAGS"], "actorBuildTags"),
             actor_full_name: sources.string(&["ACTOR_FULL_NAME"], "actorFullName"),
             workflow_key: sources.string(&["APIFY_WORKFLOW_KEY"], "workflowKey"),
-            started_at: sources.date(&["ACTOR_STARTED_AT", "APIFY_STARTED_AT"], "startedAt"),
-            timeout_at: sources.date(&["ACTOR_TIMEOUT_AT", "APIFY_TIMEOUT_AT"], "timeoutAt"),
-            max_paid_dataset_items: sources.number(&["ACTOR_MAX_PAID_DATASET_ITEMS"], "maxPaidDatasetItems"),
-            dedicated_cpus: sources.number(&["APIFY_DEDICATED_CPUS"], "dedicatedCpus"),
+            started_at: sources.date(&["ACTOR_STARTED_AT", "APIFY_STARTED_AT"], "startedAt")?,
+            timeout_at: sources.date(&["ACTOR_TIMEOUT_AT", "APIFY_TIMEOUT_AT"], "timeoutAt")?,
+            max_paid_dataset_items: sources.number(&["ACTOR_MAX_PAID_DATASET_ITEMS"], "maxPaidDatasetItems")?,
+            dedicated_cpus: sources.number(&["APIFY_DEDICATED_CPUS"], "dedicatedCpus")?,
             container_port: sources
-                .number(&["ACTOR_WEB_SERVER_PORT", "APIFY_CONTAINER_PORT"], "containerPort")
+                .number(&["ACTOR_WEB_SERVER_PORT", "APIFY_CONTAINER_PORT"], "containerPort")?
                 .unwrap_or(4321),
             container_url: sources.string_or(
                 &["ACTOR_WEB_SERVER_URL", "APIFY_CONTAINER_URL"],
                 "containerUrl",
                 "http://localhost:4321",
             ),
-            standby_port: sources.number(&["ACTOR_STANDBY_PORT"], "standbyPort").unwrap_or(4321),
+            standby_port: sources.number(&["ACTOR_STANDBY_PORT"], "standbyPort")?.unwrap_or(4321),
             standby_url: sources.string(&["ACTOR_STANDBY_URL"], "standbyUrl"),
             proxy_hostname: sources.string_or(&["APIFY_PROXY_HOSTNAME"], "proxyHostname", "proxy.apify.com"),
             proxy_password: sources.string(&["APIFY_PROXY_PASSWORD"], "proxyPassword"),
-            proxy_port: sources.number(&["APIFY_PROXY_PORT"], "proxyPort").unwrap_or(8000),
+            proxy_port: sources.number(&["APIFY_PROXY_PORT"], "proxyPort")?.unwrap_or(8000),
             proxy_status_url: sources.string_or(
                 &["APIFY_PROXY_STATUS_URL"],
                 "proxyStatusUrl",
@@ -344,7 +444,18 @@ impl Configuration {
             actor_pricing_info: sources.string(&["APIFY_ACTOR_PRICING_INFO"], "actorPricingInfo"),
             charged_event_counts: sources.string(&["APIFY_CHARGED_ACTOR_EVENT_COUNTS"], "chargedEventCounts"),
             actor_storages_json: sources.string(&["ACTOR_STORAGES_JSON"], "actorStoragesJson"),
-        }
+            storage_client_options: match sources.file.get("storageClientOptions") {
+                None | Some(Value::Null) => StorageClientOptions::default(),
+                Some(Value::Object(options)) => StorageClientOptions::from_json(options)?,
+                Some(value) => {
+                    return Err(ConfigurationError {
+                        name: "storageClientOptions".to_owned(),
+                        value: value.to_string(),
+                        expected: "an object",
+                    });
+                }
+            },
+        })
     }
 }
 
@@ -356,8 +467,12 @@ mod tests {
     use super::*;
 
     fn configuration(vars: &[(&str, &str)], file: Option<&str>) -> Configuration {
+        try_configuration(vars, file).unwrap()
+    }
+
+    fn try_configuration(vars: &[(&str, &str)], file: Option<&str>) -> Result<Configuration, ConfigurationError> {
         let vars: HashMap<String, String> = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-        Configuration::from_sources(|name| vars.get(name).cloned(), file.map(str::to_owned))
+        Configuration::try_from_sources(|name| vars.get(name).cloned(), file.map(str::to_owned))
     }
 
     #[test]
@@ -373,6 +488,23 @@ mod tests {
         assert_eq!(config.container_url, "http://localhost:4321");
         assert_eq!(config.max_total_charge_usd, f64::INFINITY);
         assert_eq!(config.crawlee, crawlee::Configuration::default());
+    }
+
+    /// `storageClientOptions` of `crawlee.json`, the options of the SDK's API clients.
+    #[test]
+    fn storage_client_options_come_from_the_file() {
+        assert_eq!(configuration(&[], None).storage_client_options, StorageClientOptions::default());
+        let file = r#"{"storageClientOptions": {"maxRetries": 5, "minDelayBetweenRetriesMillis": 250,
+            "timeoutMaxSecs": 60, "headers": {"x-integration": "test"}, "other": true}}"#;
+        let options = configuration(&[], Some(file)).storage_client_options;
+        assert_eq!(options.max_retries, Some(5));
+        assert_eq!(options.min_delay_between_retries, Some(Duration::from_millis(250)));
+        assert_eq!(options.timeout_max, Some(Duration::from_secs(60)));
+        assert_eq!(options.timeout_short, None);
+        assert_eq!(options.headers, [("x-integration".to_owned(), "test".to_owned())]);
+        let invalid = try_configuration(&[], Some(r#"{"storageClientOptions": {"maxRetries": "many"}}"#));
+        assert_eq!(invalid.unwrap_err().name, "storageClientOptions.maxRetries");
+        assert!(try_configuration(&[], Some(r#"{"storageClientOptions": 3}"#)).is_err());
     }
 
     #[test]
@@ -448,16 +580,34 @@ mod tests {
         assert_eq!(config.dedicated_cpus, Some(1.5));
         assert_eq!((config.proxy_port, config.standby_port), (8080, 4322));
         assert_eq!(config.max_paid_dataset_items, Some(0));
-        // Out of the range of a port, and not a number: the default.
-        let config = configuration(&[("APIFY_PROXY_PORT", "70000"), ("ACTOR_STANDBY_PORT", "1_000")], None);
-        assert_eq!((config.proxy_port, config.standby_port), (8000, 4321));
+    }
+
+    /// As the JS SDK's `new Configuration()` throws, an invalid number or date is an error, here
+    /// and in the settings crawlee-rs reads.
+    #[test]
+    fn invalid_values_are_errors() {
+        let error = |vars: &[(&str, &str)], file: Option<&str>| try_configuration(vars, file).unwrap_err().to_string();
+        assert_eq!(
+            error(&[("ACTOR_STANDBY_PORT", "1_000")], None),
+            "Invalid value of ACTOR_STANDBY_PORT: \"1_000\" (expected a port number, from 0 to 65535)"
+        );
+        assert!(
+            error(&[("APIFY_PROXY_PORT", "70000")], None).contains("APIFY_PROXY_PORT"),
+            "out of the range of a port"
+        );
+        assert_eq!(
+            error(&[("ACTOR_STARTED_AT", "yesterday")], None),
+            "Invalid value of ACTOR_STARTED_AT: \"yesterday\" (expected an RFC 3339 date)"
+        );
+        assert!(error(&[("ACTOR_MAX_TOTAL_CHARGE_USD", "lots")], None).contains("ACTOR_MAX_TOTAL_CHARGE_USD"));
+        assert!(error(&[], Some(r#"{"proxyPort": "abc"}"#)).contains("proxyPort"), "named by the file's key");
+        assert!(error(&[("APIFY_MEMORY_MBYTES", "lots")], None).contains("CRAWLEE_MEMORY_MBYTES"), "crawlee-rs's too");
     }
 
     #[test]
     fn zero_max_total_charge_means_no_limit() {
         assert_eq!(configuration(&[("ACTOR_MAX_TOTAL_CHARGE_USD", "0")], None).max_total_charge_usd, f64::INFINITY);
         assert_eq!(configuration(&[("ACTOR_MAX_TOTAL_CHARGE_USD", "1.5")], None).max_total_charge_usd, 1.5);
-        assert_eq!(configuration(&[("ACTOR_MAX_TOTAL_CHARGE_USD", "lots")], None).max_total_charge_usd, f64::INFINITY);
     }
 
     #[test]
@@ -491,8 +641,5 @@ mod tests {
         assert_eq!(config.timeout_at.unwrap().to_rfc3339(), "2017-01-01T01:00:00+00:00");
         assert_eq!(config.max_paid_dataset_items, Some(1000));
         assert_eq!(config.dedicated_cpus, Some(2.5));
-
-        let invalid = configuration(&[("ACTOR_STARTED_AT", "yesterday")], None);
-        assert_eq!(invalid.started_at, None, "ignored with a warning, as invalid numbers are");
     }
 }

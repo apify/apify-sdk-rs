@@ -35,10 +35,11 @@ pub use crate::actor::{
 };
 pub use crate::child_runs::ChildRunClient;
 pub use crate::client::{RateLimitCounter, new_client, new_client_builder};
-pub use crate::configuration::Configuration;
+pub use crate::configuration::{Configuration, ConfigurationError, StorageClientOptions};
 pub use crate::input::{ActorInputError, ActorInputErrorCode, GetInputError, Input};
 pub use crate::platform::{
-    AbortOptions, CallOptions, MetamorphOptions, ResurrectOptions, RunLog, RunTimeout, WebhookOptions,
+    AbortOptions, CallOptions, CallTaskOptions, MetamorphOptions, ResurrectOptions, RunLog, RunTimeout, StartOptions,
+    StartTaskOptions, WebhookOptions,
 };
 pub use crate::proxy::{ProxyConfiguration, ProxyConfigurationOptions};
 pub use crate::push::{InvalidItem, OnInvalidItems, PushError, PushOptions, PushResult};

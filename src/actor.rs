@@ -119,7 +119,8 @@ impl Default for InitOptions {
 pub struct ExitOptions {
     /// The last status message of the run.
     pub status_message: Option<String>,
-    pub exit_code: i32,
+    /// The exit code of the process. `None` is 0 for [`Actor::exit`] and 1 for [`Actor::fail`].
+    pub exit_code: Option<i32>,
     /// End the process. With `false`, `exit` only tears the Actor down and returns.
     pub exit: bool,
     /// How long to wait for event listeners and storages before exiting anyway. Default 30 s.
@@ -147,7 +148,7 @@ impl ExitOptions {
     fn to_event_options(&self) -> crawlee::core::ExitOptions {
         crawlee::core::ExitOptions {
             status_message: self.status_message.clone(),
-            exit_code: self.exit_code,
+            exit_code: self.code(),
             exit: self.exit,
             timeout: self.timeout,
         }
@@ -156,18 +157,18 @@ impl ExitOptions {
 
 impl Default for ExitOptions {
     fn default() -> Self {
-        ExitOptions {
-            status_message: None,
-            exit_code: exit_codes::SUCCESS,
-            exit: true,
-            timeout: Duration::from_secs(30),
-        }
+        ExitOptions { status_message: None, exit_code: None, exit: true, timeout: Duration::from_secs(30) }
     }
 }
 
 impl ExitOptions {
     pub fn message(message: impl Into<String>) -> Self {
         ExitOptions { status_message: Some(message.into()), ..ExitOptions::default() }
+    }
+
+    /// The exit code `exit` ends the process with.
+    fn code(&self) -> i32 {
+        self.exit_code.unwrap_or(exit_codes::SUCCESS)
     }
 }
 
@@ -209,10 +210,8 @@ struct Inner {
     rebooting: AtomicBool,
     handlers: Mutex<Handlers>,
     websocket: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// The options of the exit in progress.
-    exit_options: Mutex<Option<ExitOptions>>,
     status_messages: StatusMessages,
-    child_runs: ChildRunTracker,
+    child_runs: Arc<ChildRunTracker>,
     push_buffer: Arc<PushBuffer>,
 }
 
@@ -279,11 +278,16 @@ fn state() -> &'static Inner {
 /// Initialization failed.
 #[derive(Debug, thiserror::Error)]
 pub enum InitError {
+    /// A crawlee-rs service was used before `init`, so the Actor's cannot be installed: e.g. a
+    /// storage was opened or a crawler built before it, which read the configuration.
+    #[error(transparent)]
+    ServiceConflict(crawlee::core::services::ServiceConflictError),
+    /// [`InitOptions::storage`] was given, and another storage was installed before `init`.
     #[error(
-        "Actor::init() was called after the crawlee-rs services were used or set: a storage was opened or a crawler \
-         was built before it. Call Actor::init() first, and pass a storage of your own as InitOptions::storage."
+        "A storage backend is already registered with crawlee-rs, so the Actor cannot install its own. Pass it as \
+         `InitOptions::storage` instead of calling `Services::set_global_storage()`."
     )]
-    ServicesAlreadySet,
+    StorageAlreadySet(#[source] crawlee::core::services::ServiceConflictError),
     #[error(transparent)]
     Storage(#[from] crawlee::core::StorageError),
     #[error(transparent)]
@@ -297,6 +301,10 @@ pub enum InitError {
     /// Invalid child run options.
     #[error("{0}")]
     ChildRunOptions(String),
+    /// A setting of the environment or `crawlee.json` has an invalid value, which the JS SDK's
+    /// `new Configuration()` throws for.
+    #[error(transparent)]
+    Configuration(#[from] crate::ConfigurationError),
 }
 
 fn flush_and_exit(code: i32) -> ! {
@@ -309,41 +317,50 @@ impl Actor {
     /// Runs `user_function` as an Actor: [`Actor::init`], the function, then [`Actor::exit`].
     /// When the function fails or panics, the error is logged and the run exits with code 91.
     ///
+    /// Returns the function's value, which is seen only when [`ExitOptions::exit`] is `false`
+    /// (`None` when the function failed), or the error of `init`, as JS's `main` rejects with it.
+    ///
     /// ```no_run
     /// # use apify::Actor;
-    /// # async fn run() {
+    /// # async fn run() -> Result<(), apify::InitError> {
     /// Actor::main(|| async {
     ///     let input: serde_json::Value = Actor::get_input().await?;
     ///     Actor::push_data(&input).await?;
     ///     Ok(())
     /// })
-    /// .await;
+    /// .await?;
+    /// # Ok(())
     /// # }
     /// ```
-    pub async fn main<F, Fut>(user_function: F)
+    pub async fn main<T, F, Fut>(user_function: F) -> Result<Option<T>, InitError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = anyhow::Result<()>>,
+        Fut: Future<Output = anyhow::Result<T>>,
     {
-        Self::main_with(InitOptions::default(), ExitOptions::default(), user_function).await;
+        Self::main_with(InitOptions::default(), ExitOptions::default(), user_function).await
     }
 
     /// [`main`](Self::main) with options.
-    pub async fn main_with<F, Fut>(init: InitOptions, exit: ExitOptions, user_function: F)
+    pub async fn main_with<T, F, Fut>(
+        init: InitOptions,
+        exit: ExitOptions,
+        user_function: F,
+    ) -> Result<Option<T>, InitError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = anyhow::Result<()>>,
+        Fut: Future<Output = anyhow::Result<T>>,
     {
-        if let Err(err) = Self::init(init).await {
-            tracing::error!("Initializing the Actor failed: {err}");
-            flush_and_exit(exit_codes::ERROR_UNKNOWN);
-        }
+        Self::init(init).await?;
         // A panic counts as a failure too, as anything thrown does in JS: the hook has reported it.
         match AssertUnwindSafe(user_function()).catch_unwind().await {
-            Ok(Ok(())) => Self::exit(exit).await,
+            Ok(Ok(value)) => {
+                Self::exit(exit).await;
+                Ok(Some(value))
+            }
             Ok(Err(err)) => {
                 tracing::error!("{err:?}");
-                Self::exit(ExitOptions { exit_code: exit_codes::ERROR_USER_FUNCTION_THREW, ..exit }).await;
+                Self::exit(ExitOptions { exit_code: Some(exit_codes::ERROR_USER_FUNCTION_THREW), ..exit }).await;
+                Ok(None)
             }
             Err(panic) => {
                 let message = panic
@@ -352,7 +369,8 @@ impl Actor {
                     .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                     .unwrap_or("Box<dyn Any>");
                 tracing::error!("The user function panicked: {message}");
-                Self::exit(ExitOptions { exit_code: exit_codes::ERROR_USER_FUNCTION_THREW, ..exit }).await;
+                Self::exit(ExitOptions { exit_code: Some(exit_codes::ERROR_USER_FUNCTION_THREW), ..exit }).await;
+                Ok(None)
             }
         }
     }
@@ -361,12 +379,12 @@ impl Actor {
     /// crawlee-rs services, connects to the platform events, and purges the local default
     /// storages. Later calls do nothing.
     pub async fn init(options: InitOptions) -> Result<(), InitError> {
+        // One `init` at a time: a concurrent one waits for it, then does nothing.
+        static INIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _init = INIT.lock().await;
         if STATE.get().is_some() {
             tracing::debug!("The Actor was already initialized");
             return Ok(());
-        }
-        if Services::is_global_set() {
-            return Err(InitError::ServicesAlreadySet);
         }
         let tracking = TrackingOptions {
             track_child_runs: options.track_child_runs,
@@ -375,7 +393,10 @@ impl Actor {
         };
         tracking.validate().map_err(InitError::ChildRunOptions)?;
 
-        let configuration = Arc::new(options.configuration.unwrap_or_else(Configuration::from_env));
+        let configuration = Arc::new(match options.configuration {
+            Some(configuration) => configuration,
+            None => Configuration::try_from_env()?,
+        });
         // How much the runtime runs in parallel: the CPUs Rust sees (cgroup quotas included) and
         // the tokio worker threads.
         let runtime = tokio::runtime::Handle::current();
@@ -400,7 +421,8 @@ impl Actor {
         // asked for (those the store's listing finds), and whether the default request queue holds
         // requests already (a resumed run). Not with a storage of the Actor's own, which only
         // `force_cloud` storages bypass.
-        if options.storage.is_none() {
+        // A storage installed before `init` is kept, so nothing is read ahead when any service was.
+        if options.storage.is_none() && !Services::is_global_set() {
             if configuration.is_at_home && !configuration.default_key_value_store_id.is_empty() {
                 let keys = [configuration.input_key.as_str(), crate::child_runs::CHILD_RUNS_KVS_KEY];
                 let keys = keys.into_iter().chain(options.prefetch_records.iter().map(String::as_str));
@@ -423,22 +445,32 @@ impl Actor {
         };
         let platform: Arc<dyn StorageBackend> = platform_storage.clone();
         let smart = Arc::new(SmartStorageBackend::new(configuration.clone(), charged(platform), charged(local)));
+        // Installed one by one, as in JS: the configuration, the platform events on the platform,
+        // and the storage, unless one was installed before (and no other is given).
+        Services::set_global_configuration(configuration.crawlee.clone()).map_err(InitError::ServiceConflict)?;
+        // On the platform, system info comes from the platform events; locally it is measured, by
+        // the local event manager of the global services.
+        if configuration.is_at_home {
+            let events = EventManager::new(configuration.crawlee.persist_state_interval);
+            Services::set_global_event_manager(events).map_err(InitError::ServiceConflict)?;
+        }
         let (storage, platform_storage): (Arc<dyn StorageBackend>, _) = match options.storage {
-            Some(storage) => (storage, None),
-            None => (smart.clone(), Some(platform_storage)),
+            Some(storage) => {
+                Services::set_global_storage(storage.clone()).map_err(InitError::StorageAlreadySet)?;
+                (storage, None)
+            }
+            None => match Services::set_global_storage(smart.clone()) {
+                Ok(()) => (smart.clone(), Some(platform_storage)),
+                Err(_) => {
+                    tracing::debug!("Keeping the storage backend installed before Actor::init()");
+                    (Services::global_storage(), None)
+                }
+            },
         };
+        let services = Services::global().clone();
+        let events = services.events.clone();
 
-        // On the platform, system info comes from the platform events; locally it is measured.
-        let events = if configuration.is_at_home {
-            EventManager::new(configuration.crawlee.persist_state_interval)
-        } else {
-            EventManager::local(&configuration.crawlee)
-        };
-        let services = Services::from_parts(configuration.crawlee.clone(), storage.clone(), events.clone());
-        // Only one `init` gets past this: the services can be set once.
-        Services::set_global(services.clone()).map_err(|_| InitError::ServicesAlreadySet)?;
-
-        let child_runs = ChildRunTracker::new(services.clone(), client.clone());
+        let child_runs = Arc::new(ChildRunTracker::new(services.clone(), client.clone()));
         child_runs.configure(tracking).map_err(InitError::ChildRunOptions)?;
         let push_buffer = PushBuffer::new(
             options.push_buffer_window,
@@ -458,13 +490,12 @@ impl Actor {
             rebooting: AtomicBool::new(false),
             handlers: Mutex::default(),
             websocket: Mutex::default(),
-            exit_options: Mutex::default(),
             status_messages: StatusMessages::default(),
             child_runs,
             push_buffer,
         };
         if STATE.set(inner).is_err() {
-            return Err(InitError::ServicesAlreadySet);
+            unreachable!("one init at a time, and none after one that set the state");
         }
         let state = state();
 
@@ -670,12 +701,7 @@ impl Actor {
         }
     }
 
-    /// The options of the [`exit`](Self::exit) in progress, for the listeners of [`EventKind::Exit`].
-    pub fn exit_options() -> Option<ExitOptions> {
-        state().exit_options.lock().clone()
-    }
-
-    pub(crate) fn child_run_tracker() -> &'static ChildRunTracker {
+    pub(crate) fn child_run_tracker() -> &'static Arc<ChildRunTracker> {
         &state().child_runs
     }
 
@@ -723,12 +749,11 @@ impl Actor {
             websocket.abort();
         }
         tracing::debug!("Events closed in {} ms", started.elapsed().as_millis());
-        *state().exit_options.lock() = Some(options.clone());
         events.emit(Event::Exit(options.to_event_options()));
 
         if options.exit {
             // A thread of its own: the tokio runtime may be too busy to run a timer.
-            let (timeout, code) = (options.timeout, options.exit_code);
+            let (timeout, code) = (options.timeout, options.code());
             std::thread::spawn(move || {
                 std::thread::sleep(timeout);
                 tracing::error!("Exiting the Actor timed out after {} seconds", timeout.as_secs());
@@ -754,7 +779,7 @@ impl Actor {
             }
             tracing::debug!("Storage torn down and status messages set in {} ms", started.elapsed().as_millis());
             if let Some(message) = &options.status_message {
-                let level = Some(if options.exit_code > 0 { StatusLevel::Error } else { StatusLevel::Info });
+                let level = Some(if options.code() > 0 { StatusLevel::Error } else { StatusLevel::Info });
                 Self::set_status_message(message, StatusMessageOptions { is_terminal: true, level }).await;
             }
         };
@@ -765,15 +790,15 @@ impl Actor {
             );
         }
         if options.exit {
-            flush_and_exit(options.exit_code);
+            flush_and_exit(options.code());
         }
         state().exiting.send_replace(false);
         Self::child_run_tracker().reset_abort().await;
     }
 
-    /// [`exit`](Self::exit) with exit code 1, or the code of `options` when it is not 0.
+    /// [`exit`](Self::exit) with exit code 1, unless `options` set one.
     pub async fn fail(options: ExitOptions) {
-        let exit_code = if options.exit_code == exit_codes::SUCCESS { 1 } else { options.exit_code };
+        let exit_code = Some(options.exit_code.unwrap_or(1));
         Self::exit(ExitOptions { exit_code, ..options }).await;
     }
 

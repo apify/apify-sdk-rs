@@ -153,6 +153,8 @@ async fn fail_exits_with_1_or_the_code_given() {
     let dir = tempfile::tempdir().unwrap();
     assert_exit(&run_child("fail-default", &platform_env(&api, None), dir.path()).await, 1);
     assert_exit(&run_child("fail-code", &platform_env(&api, None), dir.path()).await, 3);
+    // As `fail({ exitCode: 0 })` in JS.
+    assert_exit(&run_child("fail-zero", &platform_env(&api, None), dir.path()).await, 0);
 }
 
 /// `Actor::init` and `exit` without `Actor::main`, and the functions of the Actor in between.
@@ -274,6 +276,18 @@ async fn force_cloud_storages_bypass_a_custom_storage() {
     let output = run_child("force-cloud-custom-storage", &platform_env(&api, None), dir.path()).await;
     assert_exit(&output, 0);
     assert_eq!(api.dataset_items(DEFAULT_DATASET), [json!({ "where": "cloud" })]);
+}
+
+/// A storage installed before `init` is kept, as in JS; another one given to `init` then fails.
+#[tokio::test]
+async fn a_storage_installed_before_init_is_kept() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("storage-before-init", &platform_env(&api, None), dir.path()).await;
+    assert_exit(&output, 0);
+    assert!(String::from_utf8_lossy(&output.stdout).contains(r#"KEPT [{"where":"memory"}]"#), "{output:?}");
+    assert!(api.dataset_items(DEFAULT_DATASET).is_empty());
+    assert_exit(&run_child("storage-conflict", &[], dir.path()).await, 0);
 }
 
 #[tokio::test]
@@ -916,11 +930,14 @@ async fn the_log_keeps_the_debug_lines_of_the_start_until_its_level_is_set() {
     let output = run_child("log", &[], dir.path()).await;
     assert_exit(&output, 0);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<&str> = ["made at the start", "an info line", "a debug line", "a warning"]
+    let lines: Vec<&str> = ["made at the start", "an info line", "a debug line"]
         .into_iter()
         .filter(|line| stdout.contains(line))
         .collect();
-    assert_eq!(lines.len(), 4, "{stdout}");
+    assert_eq!(lines.len(), 3, "{stdout}");
+    // Warnings and errors go to stderr, as JS logs them with `console.warn` and `console.error`.
+    assert!(!stdout.contains("a warning"), "{stdout}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("a warning"), "{output:?}");
     // The kept lines are logged when the level is set, before the debug lines after it.
     let position = |line: &str| stdout.find(line).unwrap();
     assert!(position("an info line") < position("made at the start"), "{stdout}");
@@ -932,30 +949,42 @@ async fn the_log_keeps_the_debug_lines_of_the_start_until_its_level_is_set() {
     let output = run_child("log", &[("APIFY_LOG_LEVEL", "WARNING".to_owned())], dir.path()).await;
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("an info line") && !stdout.contains("made at the start"), "{stdout}");
+
+    // `APIFY_LOG_FORMAT=json` writes JSON lines, the kept ones too.
+    let output = run_child("log", &[("APIFY_LOG_FORMAT", "JSON".to_owned())], dir.path()).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // After the test harness's own lines.
+    let records: Vec<Value> = stdout
+        .lines()
+        .filter_map(|line| line.find('{').map(|start| serde_json::from_str(&line[start..]).unwrap()))
+        .collect();
+    let messages: Vec<&str> = records.iter().map(|record| record["msg"].as_str().unwrap()).collect();
+    assert_eq!(messages, ["my_actor: an info line", "apify::client: made at the start", "my_actor: a debug line"]);
+    assert_eq!(records[2]["level"], "DEBUG");
 }
 
 /// The scenarios, run by [`run_child`]. Does nothing in a normal test run.
-/// A run that cannot initialize exits with 92 before the user function runs: here, the platform
-/// events cannot be connected to.
+/// `main` returns the error of an init that fails, before the user function runs: here, the
+/// platform events cannot be connected to.
 #[tokio::test]
-async fn an_unreachable_events_websocket_fails_the_init_with_92() {
+async fn an_unreachable_events_websocket_fails_the_init() {
     let api = FakeApi::start().await;
     let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let output = run_child("echo", &platform_env(&api, Some(format!("ws://{refused}"))), dir.path()).await;
-    assert_exit(&output, 92);
+    assert_exit(&output, 1);
     assert!(String::from_utf8_lossy(&output.stdout).contains("Initializing the Actor failed"));
     assert!(api.dataset_items(DEFAULT_DATASET).is_empty(), "the user function did not run");
 }
 
 /// Tracked child runs that cannot be read fail the init too.
 #[tokio::test]
-async fn malformed_tracked_child_runs_fail_the_init_with_92() {
+async fn malformed_tracked_child_runs_fail_the_init() {
     let api = FakeApi::start().await;
     api.put_record(DEFAULT_STORE, "APIFY_ACTOR_CHILD_RUNS", br#"["not", "a map"]"#, "application/json; charset=utf-8");
     let dir = tempfile::tempdir().unwrap();
     let output = run_child("echo", &platform_env(&api, None), dir.path()).await;
-    assert_exit(&output, 92);
+    assert_exit(&output, 1);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Initializing the Actor failed"), "{stdout}");
     assert!(stdout.contains("are malformed"), "{stdout}");
@@ -1037,6 +1066,16 @@ async fn an_exit_without_exiting_returns() {
     assert_exit(&output, 4);
     assert!(String::from_utf8_lossy(&output.stdout).contains("RETURNED FROM EXIT"));
     assert_eq!(terminal_messages(&api), ["Torn down"]);
+}
+
+/// `main` returns the user function's value when its exit does not end the process.
+#[tokio::test]
+async fn main_returns_the_value_of_the_user_function() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("main-value", &platform_env(&api, None), dir.path()).await;
+    assert_exit(&output, 0);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("MAIN RETURNED Some(42)"));
 }
 
 /// Runs the `graceful` scenario, aborted 500 ms after it connected to the platform events.
@@ -1128,12 +1167,17 @@ fn run_scenario(scenario: String) {
             }
             "echo" => {
                 let exit = apify::ExitOptions::message("Echoed");
-                Actor::main_with(apify::InitOptions::default(), exit, || async move {
+                let result = Actor::main_with(apify::InitOptions::default(), exit, || async move {
                     let input: Value = Actor::get_input().await?;
                     Actor::push_data(&json!({ "echo": input })).await?;
                     Ok(())
                 })
-                .await
+                .await;
+                // What a `main` returning the error does.
+                if let Err(err) = result {
+                    println!("Initializing the Actor failed: {err}");
+                    std::process::exit(1);
+                }
             }
             "multi-tenant" => {
                 Actor::main(|| async move {
@@ -1155,6 +1199,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "echo-stdout" => {
                 Actor::main(|| async move {
@@ -1163,17 +1208,18 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "fail" => {
                 let exit = apify::ExitOptions::message("Done");
-                Actor::main_with(apify::InitOptions::default(), exit, || async { anyhow::bail!("boom") }).await
+                Actor::main_with::<(), _, _>(apify::InitOptions::default(), exit, || async { anyhow::bail!("boom") }).await.unwrap();
             }
             "abort-with-parent" => {
                 Actor::main(|| async move {
-                    let options = |abort_with_parent, token: Option<&str>| apify::CallOptions {
+                    let options = |abort_with_parent, token: Option<&str>| apify::StartOptions {
                         abort_with_parent,
                         token: token.map(str::to_owned),
-                        ..apify::CallOptions::default()
+                        ..apify::StartOptions::default()
                     };
                     Actor::start("user/a", None::<&Value>, options(true, None)).await?;
                     Actor::start("user/b", None::<&Value>, options(false, None)).await?;
@@ -1183,6 +1229,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "reboot-retry" => {
                 Actor::main(|| async move {
@@ -1206,6 +1253,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "wait" | "migrate" => {
                 Actor::main(|| async move {
@@ -1216,6 +1264,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "queue-short" | "queue-pending" | "queue-pending-fail" | "queue-migrate" => {
                 Actor::main(|| async move {
@@ -1240,6 +1289,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "queue-resumed" => {
                 Actor::main(|| async move {
@@ -1254,6 +1304,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "platform" => {
                 Actor::main(|| async move {
@@ -1262,15 +1313,14 @@ fn run_scenario(scenario: String) {
                         apify::CallOptions { timeout: Some(apify::RunTimeout::Inherit), ..Default::default() };
                     let run = Actor::call("apify/hello-world", Some(&json!({ "a": 1 })), inherit).await?;
                     assert_eq!(run.status.as_deref(), Some("SUCCEEDED"));
-                    let mut options = apify::CallOptions::default();
-                    options.start.memory_mbytes = Some(512);
+                    let options = apify::CallTaskOptions { memory_mbytes: Some(512), ..Default::default() };
                     Actor::call_task("user/task", None::<&Value>, options).await?;
                     let minute = apify::RunTimeout::Duration(Duration::from_secs(60));
-                    let options = apify::CallOptions { timeout: Some(minute), ..Default::default() };
+                    let options = apify::StartTaskOptions { timeout: Some(minute), ..Default::default() };
                     let run = Actor::start_task("user/task", Some(&json!({ "b": 2 })), options).await?;
                     assert_eq!(run.status.as_deref(), Some("READY"), "not waited for");
-                    let mut resurrect = apify::ResurrectOptions { timeout: Some(minute), ..Default::default() };
-                    resurrect.resurrect.memory_mbytes = Some(256);
+                    let resurrect =
+                        apify::ResurrectOptions { timeout: Some(minute), memory_mbytes: Some(256), ..Default::default() };
                     Actor::resurrect("old-run", resurrect).await?;
                     let abort = apify::AbortOptions {
                         status_message: Some("Stopped by the parent".to_owned()),
@@ -1291,6 +1341,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "ppe" => {
                 Actor::main(|| async move {
@@ -1318,6 +1369,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "ppe-persisted" => {
                 Actor::main(|| async move {
@@ -1329,6 +1381,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "ppe-counts" => {
                 let init = apify::InitOptions { unbuffered_first_pushes: 0, ..Default::default() };
@@ -1352,6 +1405,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "ppe-concurrent" => {
                 Actor::main(|| async move {
@@ -1370,6 +1424,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "ppe-failures" => {
                 Actor::main(|| async move {
@@ -1387,6 +1442,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "deleted-dataset" => {
                 Actor::main(|| async move {
@@ -1417,6 +1473,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "ppe-datasets" => {
                 Actor::main(|| async move {
@@ -1438,6 +1495,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "buffered" => {
                 // All buffered.
@@ -1477,6 +1535,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "buffered-budget" => {
                 // All buffered.
@@ -1502,6 +1561,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "buffered-first" => {
                 let init = apify::InitOptions { unbuffered_first_pushes: 2, ..Default::default() };
@@ -1521,6 +1581,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "buffered-repair" => {
                 // All buffered.
@@ -1573,6 +1634,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "ppe-local" => {
                 Actor::main(|| async move {
@@ -1581,6 +1643,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "init-exit" => {
                 async fn echo() -> anyhow::Result<()> {
@@ -1633,9 +1696,13 @@ fn run_scenario(scenario: String) {
                 Actor::set_status_message_in_background("Scraper finished", apify::StatusMessageOptions::default());
                 Actor::exit(apify::ExitOptions::default()).await;
             }
-            "fail-default" | "fail-code" => {
+            "fail-default" | "fail-code" | "fail-zero" => {
                 Actor::init(apify::InitOptions::default()).await.unwrap();
-                let exit_code = if scenario == "fail-code" { 3 } else { apify::exit_codes::SUCCESS };
+                let exit_code = match scenario.as_str() {
+                    "fail-code" => Some(3),
+                    "fail-zero" => Some(apify::exit_codes::SUCCESS),
+                    _ => None,
+                };
                 Actor::fail(apify::ExitOptions { exit_code, ..apify::ExitOptions::default() }).await;
             }
             "status-local" => {
@@ -1650,9 +1717,9 @@ fn run_scenario(scenario: String) {
             }
             "child-runs" => {
                 Actor::init(apify::InitOptions::default()).await.unwrap();
-                let a = Actor::start("user/a", Some(&json!({ "n": 1 })), apify::CallOptions::default()).await.unwrap();
-                let b = Actor::start_task("user/b", None::<&Value>, apify::CallOptions::default()).await.unwrap();
-                let with_parent = apify::CallOptions { abort_with_parent: true, ..apify::CallOptions::default() };
+                let a = Actor::start("user/a", Some(&json!({ "n": 1 })), apify::StartOptions::default()).await.unwrap();
+                let b = Actor::start_task("user/b", None::<&Value>, apify::StartTaskOptions::default()).await.unwrap();
+                let with_parent = apify::StartOptions { abort_with_parent: true, ..apify::StartOptions::default() };
                 let c = Actor::start("user/c", None::<&Value>, with_parent).await.unwrap();
                 println!("RUNS {} {} {}", a.id, b.id, c.id);
                 let listed: Vec<String> = Actor::child_runs()
@@ -1717,7 +1784,7 @@ fn run_scenario(scenario: String) {
                 });
                 // Without the process exit, the teardown's own deadline returns from `exit`.
                 let options = apify::ExitOptions {
-                    exit_code: 7,
+                    exit_code: Some(7),
                     timeout: Duration::from_secs(1),
                     exit: blocking,
                     ..apify::ExitOptions::default()
@@ -1727,12 +1794,18 @@ fn run_scenario(scenario: String) {
                 println!("RETURNED FROM EXIT AFTER {} ms", started.elapsed().as_millis());
                 std::process::exit(0);
             }
+            "main-value" => {
+                let torn_down = apify::ExitOptions { exit: false, ..apify::ExitOptions::message("Torn down") };
+                let value = Actor::main_with(apify::InitOptions::default(), torn_down, || async { Ok(42) }).await;
+                println!("MAIN RETURNED {:?}", value.unwrap());
+                std::process::exit(0);
+            }
             "exit-twice" => {
                 Actor::init(apify::InitOptions::default()).await.unwrap();
                 let torn_down = apify::ExitOptions { exit: false, ..apify::ExitOptions::message("Torn down") };
                 Actor::exit(torn_down).await;
                 println!("RETURNED FROM EXIT");
-                Actor::exit(apify::ExitOptions { exit_code: 4, ..apify::ExitOptions::default() }).await;
+                Actor::exit(apify::ExitOptions { exit_code: Some(4), ..apify::ExitOptions::default() }).await;
                 unreachable!("exited");
             }
             "exit-concurrent" => {
@@ -1742,22 +1815,24 @@ fn run_scenario(scenario: String) {
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         println!("EXIT LISTENER DONE");
                     });
-                    tokio::spawn(Actor::exit(apify::ExitOptions { exit_code: 3, ..apify::ExitOptions::message("First") }));
+                    tokio::spawn(Actor::exit(apify::ExitOptions { exit_code: Some(3), ..apify::ExitOptions::message("First") }));
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     Ok(())
                 })
-                .await;
+                .await
+                .unwrap();
                 // `main`'s exit waits for the first one, which ends the process.
                 unreachable!("exited");
             }
             "panic" => {
                 let exit = apify::ExitOptions::message("Done");
-                Actor::main_with(apify::InitOptions::default(), exit, || async {
+                Actor::main_with::<(), _, _>(apify::InitOptions::default(), exit, || async {
                     let state = Actor::services().auto_saved_value("STATE", || json!({ "count": 0 })).await?;
                     state.lock()["count"] = json!(1);
                     panic!("the user function panics");
                 })
                 .await
+                .unwrap();
             }
             "open-shared" => {
                 Actor::main(|| async {
@@ -1774,6 +1849,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "graceful" => {
                 let var = |name: &str| std::env::var(name).unwrap().parse::<u64>().unwrap();
@@ -1803,6 +1879,7 @@ fn run_scenario(scenario: String) {
                     Ok(())
                 })
                 .await
+                .unwrap();
             }
             "status-faults" => {
                 Actor::init(apify::InitOptions::default()).await.unwrap();
@@ -1817,10 +1894,27 @@ fn run_scenario(scenario: String) {
             "before-init" => {
                 Actor::is_at_home();
             }
+            "storage-before-init" => {
+                let storage = Arc::new(crawlee::core::MemoryStorageBackend::new());
+                crawlee::Services::set_global_storage(storage.clone()).unwrap();
+                Actor::init(apify::InitOptions::default()).await.unwrap();
+                Actor::push_data(&json!({ "where": "memory" })).await.unwrap();
+                let dataset = crawlee::Dataset::open(storage.as_ref(), crawlee::StorageIdentifier::Default).await;
+                let items = dataset.unwrap().get_data::<Value>(Default::default()).await.unwrap().items;
+                println!("KEPT {}", serde_json::to_string(&items).unwrap());
+                Actor::exit(apify::ExitOptions::default()).await;
+            }
+            "storage-conflict" => {
+                crawlee::Services::set_global_storage(Arc::new(crawlee::core::MemoryStorageBackend::new())).unwrap();
+                let storage = Arc::new(crawlee::core::MemoryStorageBackend::new());
+                let result = Actor::init(apify::InitOptions { storage: Some(storage), ..Default::default() }).await;
+                assert!(matches!(result, Err(apify::InitError::StorageAlreadySet(_))), "{result:?}");
+                std::process::exit(0);
+            }
             "late-init" => {
                 crawlee::Services::global();
                 let result = Actor::init(apify::InitOptions::default()).await;
-                assert!(matches!(result, Err(apify::InitError::ServicesAlreadySet)));
+                assert!(matches!(result, Err(apify::InitError::ServiceConflict(_))), "{result:?}");
                 std::process::exit(0);
             }
             other => panic!("unknown scenario {other}"),

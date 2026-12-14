@@ -308,6 +308,29 @@ pub fn new_client_builder(configuration: &Configuration, rate_limits: RateLimitC
     if let Some(token) = configuration.token.as_deref() {
         builder = builder.token(token);
     }
+    // `storageClientOptions` go to every client of the SDK, as `newClient` spreads them in JS.
+    let options = &configuration.storage_client_options;
+    if let Some(max_retries) = options.max_retries {
+        builder = builder.max_retries(max_retries);
+    }
+    if let Some(delay) = options.min_delay_between_retries {
+        builder = builder.min_delay_between_retries(delay);
+    }
+    if let Some(timeout) = options.timeout_short {
+        builder = builder.timeout_short(timeout);
+    }
+    if let Some(timeout) = options.timeout_medium {
+        builder = builder.timeout_medium(timeout);
+    }
+    if let Some(timeout) = options.timeout_long {
+        builder = builder.timeout_long(timeout);
+    }
+    if let Some(timeout) = options.timeout_max {
+        builder = builder.timeout_max(timeout);
+    }
+    for (name, value) in &options.headers {
+        builder = builder.default_header(name, value);
+    }
     match ZstdHttpCompressor::new(configuration.api_zstd_level) {
         Ok(compressor) => builder = builder.http_compressor(Arc::new(compressor)),
         Err(err) => tracing::warn!("Keeping the API client's own compression for its requests: {err}"),

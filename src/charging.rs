@@ -48,7 +48,7 @@ pub const CHARGING_STATE_KEY: &str = "APIFY_ACTOR_CHARGING_STATE";
 
 /// The persisted charging state: the charged count of each event.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct ChargingRecord {
     charged_event_counts: IndexMap<String, u64>,
 }
@@ -1001,6 +1001,15 @@ impl StorageBackend for ChargingStorageBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The zod schema of JS strips the keys it does not know, so a state written by another SDK
+    /// version is restored.
+    #[test]
+    fn a_saved_state_with_other_keys_is_restored() {
+        let saved = serde_json::json!({ "chargedEventCounts": { "a": 2 }, "savedBy": "other" });
+        let record: ChargingRecord = serde_json::from_value(saved).unwrap();
+        assert_eq!(record.charged_event_counts["a"], 2);
+    }
 
     fn manager(max: f64, prices: &[(&str, f64)], charged: &[(&str, u64)]) -> ChargingManager {
         let events: serde_json::Map<String, Value> = prices

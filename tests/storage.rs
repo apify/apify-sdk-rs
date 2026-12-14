@@ -10,7 +10,7 @@ use crawlee::core::storage::backend::StorageKind;
 use crawlee::{RequestManager, Services, StorageIdentifier};
 use serde_json::{Value, json};
 
-use common::{DEFAULT_DATASET, DEFAULT_QUEUE, DEFAULT_STORE, FakeApi, TOKEN};
+use common::{DEFAULT_DATASET, DEFAULT_QUEUE, DEFAULT_STORE, FakeApi, TOKEN, USERNAME};
 
 fn configuration(api: &FakeApi, is_at_home: bool) -> Arc<Configuration> {
     Arc::new(Configuration {
@@ -285,6 +285,22 @@ async fn a_storage_opened_again_is_the_same_storage() {
     assert!(!recreated.same_storage(&again));
     assert_eq!(api.count_calls("POST /v2/datasets"), 2);
     assert_ne!(recreated.get_info().await.unwrap().id, id);
+}
+
+#[tokio::test]
+async fn an_existing_storage_opens_by_its_fully_qualified_name() {
+    let api = FakeApi::start().await;
+    let created = services(&api).open_dataset(&StorageIdentifier::name("my-dataset")).await.unwrap();
+    let id = created.get_info().await.unwrap().id;
+
+    let dataset = services(&api).open_dataset(format!("{USERNAME}/my-dataset")).await.unwrap();
+    assert_eq!(dataset.get_info().await.unwrap().id, id);
+    assert_eq!(api.count_calls("POST /v2/datasets"), 1, "no storage is created");
+
+    // A plain name is not found by the API, so it opens the storage of that name.
+    let by_name = services(&api).open_dataset("my-dataset").await.unwrap();
+    assert_eq!(by_name.get_info().await.unwrap().id, id);
+    assert_eq!(api.count_calls("POST /v2/datasets"), 2);
 }
 
 #[tokio::test]

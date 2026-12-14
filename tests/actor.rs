@@ -238,6 +238,24 @@ async fn every_child_run_is_recorded_listed_after_a_restart_and_aborted_with_the
     assert_eq!(aborts, ["/v2/actor-runs/child-3/abort", "/v2/actor-runs/child-6/abort"]);
 }
 
+/// Calls with one run name resolve to one child run, also after a restart (JS #951).
+#[tokio::test]
+async fn calls_with_one_run_name_resolve_to_one_child_run_after_a_restart() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let vars = platform_env(&api, None);
+    let starts = |api: &FakeApi| api.platform_calls().iter().filter(|(path, _, _)| path.ends_with("/runs")).count();
+
+    for _ in 0..2 {
+        let output = run_child("named-child-runs", &vars, dir.path()).await;
+        assert_exit(&output, 0);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("RUNS child-1 child-1 SUCCEEDED"), "{stdout}");
+        assert!(stdout.contains(r#"CHILD RUNS [("child-1", Some("scrape-eu"))]"#), "{stdout}");
+    }
+    assert_eq!(starts(&api), 1);
+}
+
 /// An empty state key is the default one, and a state can live in another store (x08).
 #[tokio::test]
 async fn states_default_their_key_and_can_live_in_a_named_store() {
@@ -1217,7 +1235,7 @@ fn run_scenario(scenario: String) {
             "abort-with-parent" => {
                 Actor::main(|| async move {
                     let options = |abort_with_parent, token: Option<&str>| apify::StartOptions {
-                        abort_with_parent,
+                        abort_with_parent: Some(abort_with_parent),
                         token: token.map(str::to_owned),
                         ..apify::StartOptions::default()
                     };
@@ -1719,7 +1737,7 @@ fn run_scenario(scenario: String) {
                 Actor::init(apify::InitOptions::default()).await.unwrap();
                 let a = Actor::start("user/a", Some(&json!({ "n": 1 })), apify::StartOptions::default()).await.unwrap();
                 let b = Actor::start_task("user/b", None::<&Value>, apify::StartTaskOptions::default()).await.unwrap();
-                let with_parent = apify::StartOptions { abort_with_parent: true, ..apify::StartOptions::default() };
+                let with_parent = apify::StartOptions { abort_with_parent: Some(true), ..apify::StartOptions::default() };
                 let c = Actor::start("user/c", None::<&Value>, with_parent).await.unwrap();
                 println!("RUNS {} {} {}", a.id, b.id, c.id);
                 let listed: Vec<String> = Actor::child_runs()
@@ -1728,6 +1746,23 @@ fn run_scenario(scenario: String) {
                     .iter()
                     .map(|run| format!("{}:{}", run.run_id, run.abort_with_parent))
                     .collect();
+                println!("CHILD RUNS {listed:?}");
+                Actor::exit(apify::ExitOptions::default()).await;
+            }
+            "named-child-runs" => {
+                Actor::init(apify::InitOptions::default()).await.unwrap();
+                let run_name = Some("scrape-eu".to_owned());
+                let input = json!({ "n": 1 });
+                let start = apify::StartOptions { run_name: run_name.clone(), memory_mbytes: Some(512), ..Default::default() };
+                let started = Actor::start("user/a", Some(&input), start).await.unwrap();
+                // The memory is not checked, as it only changes the resources of the run.
+                let call = apify::CallOptions { run_name: run_name.clone(), log: apify::RunLog::Off, ..Default::default() };
+                let called = Actor::call("user/a", Some(&input), call).await.unwrap();
+                println!("RUNS {} {} {}", started.id, called.id, called.status.unwrap_or_default());
+                let other = apify::StartOptions { run_name, ..Default::default() };
+                assert!(Actor::start("user/a", Some(&json!({ "n": 2 })), other).await.is_err());
+                let listed: Vec<(String, Option<String>)> =
+                    Actor::child_runs().await.unwrap().into_iter().map(|run| (run.run_id, run.run_name)).collect();
                 println!("CHILD RUNS {listed:?}");
                 Actor::exit(apify::ExitOptions::default()).await;
             }

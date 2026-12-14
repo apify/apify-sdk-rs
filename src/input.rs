@@ -178,27 +178,45 @@ pub(crate) enum InputSchema {
     Missing,
 }
 
-fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+/// The JSON in the file at `path`, `None` when there is no such file (`readJSONIfExists` in JS).
+/// A file that cannot be read or is not JSON fails, as `JSON.parse` throws in JS.
+fn read_json(path: &Path) -> Result<Option<Value>, ActorInputError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            let message = format!("Failed to read {}: {err}", path.display());
+            return Err(ActorInputError::new(ActorInputErrorCode::ParseFailed, message).caused_by(err));
+        }
+    };
+    serde_json::from_str(&text).map(Some).map_err(|err| {
+        let message = format!("{} is not valid JSON: {err}", path.display());
+        ActorInputError::new(ActorInputErrorCode::ParseFailed, message).caused_by(err)
+    })
 }
 
-pub(crate) fn read_input_schema(directory: &Path) -> InputSchema {
-    let actor_json = read_json(&directory.join(".actor/actor.json"));
+/// The Actor's input schema in `directory` (`readInputSchema` in JS). A malformed
+/// `.actor/actor.json` or schema file fails.
+pub(crate) fn read_input_schema(directory: &Path) -> Result<InputSchema, ActorInputError> {
+    let actor_json = read_json(&directory.join(".actor/actor.json"))?;
     let declared = actor_json.as_ref().and_then(|config| config.get("input"));
     match declared {
-        Some(schema @ Value::Object(_)) => return InputSchema::Found(schema.clone()),
+        // `typeof input === 'object'` in JS, which `null` is too: no schema then.
+        Some(Value::Null) => return Ok(InputSchema::Missing),
+        Some(schema @ (Value::Object(_) | Value::Array(_))) => return Ok(InputSchema::Found(schema.clone())),
         Some(Value::String(path)) => {
-            return read_json(&directory.join(".actor").join(path)).map_or(InputSchema::Missing, InputSchema::Found);
+            let schema = read_json(&directory.join(".actor").join(path))?;
+            return Ok(schema.map_or(InputSchema::Missing, InputSchema::Found));
         }
         _ => {}
     }
     for path in DEFAULT_INPUT_SCHEMA_PATHS {
-        if let Some(schema) = read_json(&directory.join(path)) {
-            return InputSchema::Found(schema);
+        if let Some(schema) = read_json(&directory.join(path))?.filter(|schema| crate::js::truthy(Some(schema))) {
+            return Ok(InputSchema::Found(schema));
         }
     }
-    let declares_input = declared.is_some_and(|input| !matches!(input, Value::Null | Value::Bool(false)));
-    if declares_input { InputSchema::Missing } else { InputSchema::NotDefined }
+    let declares_input = crate::js::truthy(declared);
+    Ok(if declares_input { InputSchema::Missing } else { InputSchema::NotDefined })
 }
 
 /// The input with the top-level defaults of the schema filled in.
@@ -278,14 +296,35 @@ mod tests {
         );
     }
 
+    /// A malformed `actor.json` or schema file fails, as `JSON.parse` throws in JS; a `null`
+    /// input is no schema, as `typeof null === 'object'` returns it in JS.
+    #[test]
+    fn a_malformed_schema_file_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".actor")).unwrap();
+        std::fs::write(dir.path().join(".actor/actor.json"), "{ not json").unwrap();
+        let err = read_input_schema(dir.path()).unwrap_err();
+        assert_eq!(err.code, ActorInputErrorCode::ParseFailed);
+        assert!(err.to_string().contains("actor.json is not valid JSON"), "{err}");
+
+        std::fs::write(dir.path().join(".actor/actor.json"), r#"{"input": null}"#).unwrap();
+        assert_eq!(read_input_schema(dir.path()).unwrap(), InputSchema::Missing);
+
+        std::fs::write(dir.path().join(".actor/actor.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("INPUT_SCHEMA.json"), "[1,").unwrap();
+        assert!(read_input_schema(dir.path()).is_err(), "a default path that exists is parsed");
+        std::fs::write(dir.path().join("INPUT_SCHEMA.json"), "false").unwrap();
+        assert_eq!(read_input_schema(dir.path()).unwrap(), InputSchema::NotDefined, "a falsy schema is skipped");
+    }
+
     #[test]
     fn schema_defaults_fill_in_top_level_fields() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_input_schema(dir.path()), InputSchema::NotDefined);
+        assert_eq!(read_input_schema(dir.path()).unwrap(), InputSchema::NotDefined);
 
         std::fs::create_dir(dir.path().join(".actor")).unwrap();
         std::fs::write(dir.path().join(".actor/actor.json"), r#"{"input": "./input_schema.json"}"#).unwrap();
-        assert_eq!(read_input_schema(dir.path()), InputSchema::Missing);
+        assert_eq!(read_input_schema(dir.path()).unwrap(), InputSchema::Missing);
 
         let schema = json!({ "properties": {
             "maxPages": { "type": "integer", "default": 10 },
@@ -294,7 +333,7 @@ mod tests {
             "noDefault": { "type": "string" },
         }});
         std::fs::write(dir.path().join(".actor/input_schema.json"), schema.to_string()).unwrap();
-        let InputSchema::Found(found) = read_input_schema(dir.path()) else { panic!() };
+        let InputSchema::Found(found) = read_input_schema(dir.path()).unwrap() else { panic!() };
         let input = json!({ "start": "https://apify.com", "nested": { "b": 2 } });
         let merged = apply_defaults(input.as_object().unwrap().clone(), &found);
         assert_eq!(

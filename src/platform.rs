@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::actor::Actor;
-use crate::child_runs::ChildRunClient;
+use crate::child_runs::{ChildRunClient, ChildRunRequest};
 use crate::run_log::StreamedLog;
 
 /// The shortest run timeout `RunTimeout::Inherit` gives, as in JS.
@@ -70,7 +70,20 @@ pub struct CallOptions {
     /// starting a run. A finished child run that is resurrected, e.g. with [`Actor::resurrect`],
     /// keeps its finished status in the record and is not aborted. It cannot be combined with
     /// `token`, since the token is not stored. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
-    pub abort_with_parent: bool,
+    ///
+    /// On a call that returns the run recorded under its `run_name`, the option replaces the
+    /// recorded value, and leaving it out (`None`) keeps it. `None` is `false` otherwise.
+    pub abort_with_parent: Option<bool>,
+    /// Name of the call site, made of 1 to 63 letters, digits, `_` and `-`. All calls with the same
+    /// run name return the same child run, also after a migration, reboot or resurrection of this
+    /// run.
+    ///
+    /// A call returns the run recorded under its run name in whatever status it is in, and starts
+    /// a new one only when nothing is recorded under the name, or the recorded run is not found.
+    /// Reusing the name for a different Actor, task, input, `build`, `force_permission_level` or
+    /// `webhooks` fails. An input under a `content_type` other than JSON is not checked, and a
+    /// warning is logged. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
+    pub run_name: Option<String>,
     /// Wait for memory and Actor jobs on the account, as `apify-orchestrator` does, instead of
     /// failing when the platform refuses the start for lack of them. The starts with this option
     /// go one at a time. A refused one is tried again every second once 10 seconds have passed,
@@ -112,7 +125,20 @@ pub struct StartOptions {
     /// starting a run. A finished child run that is resurrected, e.g. with [`Actor::resurrect`],
     /// keeps its finished status in the record and is not aborted. It cannot be combined with
     /// `token`, since the token is not stored. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
-    pub abort_with_parent: bool,
+    ///
+    /// On a call that returns the run recorded under its `run_name`, the option replaces the
+    /// recorded value, and leaving it out (`None`) keeps it. `None` is `false` otherwise.
+    pub abort_with_parent: Option<bool>,
+    /// Name of the call site, made of 1 to 63 letters, digits, `_` and `-`. All calls with the same
+    /// run name return the same child run, also after a migration, reboot or resurrection of this
+    /// run.
+    ///
+    /// A call returns the run recorded under its run name in whatever status it is in, and starts
+    /// a new one only when nothing is recorded under the name, or the recorded run is not found.
+    /// Reusing the name for a different Actor, task, input, `build`, `force_permission_level` or
+    /// `webhooks` fails. An input under a `content_type` other than JSON is not checked, and a
+    /// warning is logged. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
+    pub run_name: Option<String>,
     /// Wait for memory and Actor jobs on the account, as `apify-orchestrator` does, instead of
     /// failing when the platform refuses the start for lack of them. The starts with this option
     /// go one at a time. A refused one is tried again every second once 10 seconds have passed,
@@ -155,7 +181,20 @@ pub struct CallTaskOptions {
     /// starting a run. A finished child run that is resurrected, e.g. with [`Actor::resurrect`],
     /// keeps its finished status in the record and is not aborted. It cannot be combined with
     /// `token`, since the token is not stored. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
-    pub abort_with_parent: bool,
+    ///
+    /// On a call that returns the run recorded under its `run_name`, the option replaces the
+    /// recorded value, and leaving it out (`None`) keeps it. `None` is `false` otherwise.
+    pub abort_with_parent: Option<bool>,
+    /// Name of the call site, made of 1 to 63 letters, digits, `_` and `-`. All calls with the same
+    /// run name return the same child run, also after a migration, reboot or resurrection of this
+    /// run.
+    ///
+    /// A call returns the run recorded under its run name in whatever status it is in, and starts
+    /// a new one only when nothing is recorded under the name, or the recorded run is not found.
+    /// Reusing the name for a different Actor, task, input, `build`, `force_permission_level` or
+    /// `webhooks` fails. An input under a `content_type` other than JSON is not checked, and a
+    /// warning is logged. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
+    pub run_name: Option<String>,
     /// Wait for memory and Actor jobs on the account, as `apify-orchestrator` does, instead of
     /// failing when the platform refuses the start for lack of them. The starts with this option
     /// go one at a time. A refused one is tried again every second once 10 seconds have passed,
@@ -193,7 +232,20 @@ pub struct StartTaskOptions {
     /// starting a run. A finished child run that is resurrected, e.g. with [`Actor::resurrect`],
     /// keeps its finished status in the record and is not aborted. It cannot be combined with
     /// `token`, since the token is not stored. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
-    pub abort_with_parent: bool,
+    ///
+    /// On a call that returns the run recorded under its `run_name`, the option replaces the
+    /// recorded value, and leaving it out (`None`) keeps it. `None` is `false` otherwise.
+    pub abort_with_parent: Option<bool>,
+    /// Name of the call site, made of 1 to 63 letters, digits, `_` and `-`. All calls with the same
+    /// run name return the same child run, also after a migration, reboot or resurrection of this
+    /// run.
+    ///
+    /// A call returns the run recorded under its run name in whatever status it is in, and starts
+    /// a new one only when nothing is recorded under the name, or the recorded run is not found.
+    /// Reusing the name for a different Actor, task, input, `build`, `force_permission_level` or
+    /// `webhooks` fails. An input under a `content_type` other than JSON is not checked, and a
+    /// warning is logged. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
+    pub run_name: Option<String>,
     /// Wait for memory and Actor jobs on the account, as `apify-orchestrator` does, instead of
     /// failing when the platform refuses the start for lack of them. The starts with this option
     /// go one at a time. A refused one is tried again every second once 10 seconds have passed,
@@ -247,7 +299,8 @@ struct RunStart {
     token: Option<String>,
     timeout: Option<RunTimeout>,
     start: ActorStartOptions,
-    abort_with_parent: bool,
+    abort_with_parent: Option<bool>,
+    run_name: Option<String>,
     wait_for_capacity: bool,
 }
 
@@ -274,6 +327,7 @@ macro_rules! run_start {
                 ..ActorStartOptions::default()
             },
             abort_with_parent: $options.abort_with_parent,
+            run_name: $options.run_name,
             wait_for_capacity: $options.wait_for_capacity,
         }
     };
@@ -400,6 +454,22 @@ impl Actor {
         let custom_client = options.token.as_deref().map(Self::new_client);
         let client = custom_client.as_ref().unwrap_or(Self::client());
         let start = Self::start_options(options);
+        // The input is checked against the run recorded under the run name, as it is sent.
+        let checked_input = match (&options.run_name, input) {
+            (Some(_), Some(input)) => {
+                Some(serde_json::to_value(input).map_err(|err| ApifyClientError::InvalidArgument(err.to_string()))?)
+            }
+            _ => None,
+        };
+        let request = ChildRunRequest {
+            kind,
+            id,
+            input: checked_input,
+            content_type: options.start.content_type.as_deref(),
+            build: options.start.build.as_deref(),
+            force_permission_level: options.start.force_permission_level.as_deref(),
+            webhooks: options.start.webhooks.as_deref(),
+        };
         let start_once = move |start: ActorStartOptions| async move {
             match (kind, request_timeout) {
                 ("task", Some(timeout)) => {
@@ -417,7 +487,9 @@ impl Actor {
                 start_once(start).await
             }
         };
-        Self::child_run_tracker().start_child_run(custom_client.as_ref(), options.abort_with_parent, start_new).await
+        let run_name = options.run_name.as_deref();
+        let tracker = Self::child_run_tracker();
+        tracker.start_child_run(custom_client.as_ref(), options.abort_with_parent, run_name, &request, start_new).await
     }
 
     /// Starts an Actor or a task and waits for its run to finish. Like the client's `call`, but

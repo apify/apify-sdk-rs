@@ -573,9 +573,10 @@ impl StorageBackend for ApifyStorageBackend {
         Ok(backend.clone())
     }
 
-    /// Whether `id` is the id of a storage (the API also finds storages by name).
+    /// Whether the API finds a storage by `id`: its id or a fully qualified `username/name`. A
+    /// plain name, which it does not find, is opened as a name instead.
     async fn storage_exists(&self, id: &str, kind: StorageKind) -> StorageResult<bool> {
-        Ok(self.get_exists(id, kind).await?.as_deref() == Some(id))
+        Ok(self.get_exists(id, kind).await?.is_some())
     }
 
     // `purge` keeps the default no-op: the platform gives every run empty default storages.

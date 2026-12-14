@@ -335,6 +335,20 @@ async fn child_runs_started_with_abort_with_parent_are_aborted_gracefully_with_t
     assert_eq!(stored["runs"]["run:child-2"]["abortWithParent"], false);
 }
 
+/// `is_at_home`, `new_client`, `start` and `get_current_run` work before `init`, as in JS; a run
+/// started then is not tracked.
+#[tokio::test]
+async fn platform_functions_work_before_init() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("platform-before-init", &platform_env(&api, None), dir.path()).await;
+    assert_exit(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("started child-1"), "{stdout}");
+    assert!(stdout.contains("current run-1"), "{stdout}");
+    assert!(stdout.contains("tracked 0"), "{stdout}");
+}
+
 #[tokio::test]
 async fn a_migrating_run_saves_its_state_and_reboots() {
     let api = FakeApi::start().await;
@@ -370,6 +384,18 @@ async fn a_failed_reboot_can_be_retried_and_does_not_wait_for_hanging_listeners(
     assert!(stdout.contains("PERSIST_STATE is_migrating=true"), "{stdout}");
     assert!(stdout.contains("FIRST_REBOOT_FAILED"), "{stdout}");
     assert!(stdout.contains("LISTENERS_NOT_AWAITED"), "the hanging listener is not waited for: {stdout}");
+}
+
+/// A reboot waits for the listeners it calls, not for those still running from earlier events.
+#[tokio::test]
+async fn a_reboot_waits_only_for_the_listeners_it_calls() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("reboot-earlier-listeners", &platform_env(&api, None), dir.path()).await;
+    assert_exit(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("SAVED_FOR_REBOOT"), "{stdout}");
+    assert!(stdout.contains("EARLIER_NOT_AWAITED"), "{stdout}");
 }
 
 fn queue_calls(api: &FakeApi) -> Vec<String> {
@@ -1214,10 +1240,27 @@ fn run_scenario(scenario: String) {
                 let exit = apify::ExitOptions::message("Done");
                 Actor::main_with::<(), _, _>(apify::InitOptions::default(), exit, || async { anyhow::bail!("boom") }).await.unwrap();
             }
+            "platform-before-init" => {
+                // What JS lets run before `Actor.init()`, on the configuration from the environment.
+                assert!(Actor::is_at_home());
+                let _other = Actor::new_client("other");
+                let run = Actor::start("user/a", None::<&Value>, apify::StartOptions::default()).await.unwrap();
+                println!("started {}", run.id);
+                let current = Actor::get_current_run().await.unwrap().unwrap();
+                println!("current {}", current.id);
+                let marked = apify::StartOptions { abort_with_parent: Some(true), ..apify::StartOptions::default() };
+                assert!(Actor::start("user/b", None::<&Value>, marked).await.is_err(), "tracking starts in init");
+                Actor::main(|| async move {
+                    println!("tracked {}", Actor::child_runs().await?.len());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
             "abort-with-parent" => {
                 Actor::main(|| async move {
                     let options = |abort_with_parent, token: Option<&str>| apify::StartOptions {
-                        abort_with_parent,
+                        abort_with_parent: Some(abort_with_parent),
                         token: token.map(str::to_owned),
                         ..apify::StartOptions::default()
                     };
@@ -1226,6 +1269,28 @@ fn run_scenario(scenario: String) {
                     // The token of a run to abort later is not stored.
                     assert!(Actor::start("user/c", None::<&Value>, options(true, Some("other"))).await.is_err());
                     tokio::time::sleep(Duration::from_secs(60)).await;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+            "reboot-earlier-listeners" => {
+                Actor::main(|| async move {
+                    use crawlee::core::{Event, EventKind};
+                    let events = Actor::events();
+                    events.on(EventKind::PersistState, |event| async move {
+                        match event {
+                            Event::PersistState { is_migrating: false } => tokio::time::sleep(Duration::from_secs(3)).await,
+                            _ => println!("SAVED_FOR_REBOOT"),
+                        }
+                    });
+                    events.emit(Event::PersistState { is_migrating: false });
+                    let options = apify::RebootOptions { after_sleep: Some(Duration::ZERO), ..Default::default() };
+                    let started = std::time::Instant::now();
+                    Actor::reboot_with(options).await?;
+                    if started.elapsed() < Duration::from_secs(2) {
+                        println!("EARLIER_NOT_AWAITED");
+                    }
                     Ok(())
                 })
                 .await
@@ -1719,7 +1784,7 @@ fn run_scenario(scenario: String) {
                 Actor::init(apify::InitOptions::default()).await.unwrap();
                 let a = Actor::start("user/a", Some(&json!({ "n": 1 })), apify::StartOptions::default()).await.unwrap();
                 let b = Actor::start_task("user/b", None::<&Value>, apify::StartTaskOptions::default()).await.unwrap();
-                let with_parent = apify::StartOptions { abort_with_parent: true, ..apify::StartOptions::default() };
+                let with_parent = apify::StartOptions { abort_with_parent: Some(true), ..apify::StartOptions::default() };
                 let c = Actor::start("user/c", None::<&Value>, with_parent).await.unwrap();
                 println!("RUNS {} {} {}", a.id, b.id, c.id);
                 let listed: Vec<String> = Actor::child_runs()
@@ -1892,7 +1957,7 @@ fn run_scenario(scenario: String) {
                 Actor::exit(apify::ExitOptions::message("Done")).await;
             }
             "before-init" => {
-                Actor::is_at_home();
+                Actor::services();
             }
             "storage-before-init" => {
                 let storage = Arc::new(crawlee::core::MemoryStorageBackend::new());

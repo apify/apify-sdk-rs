@@ -400,6 +400,8 @@ fn data_created(value: Value) -> Response {
 }
 
 fn find_dataset<'a>(data: &'a mut Data, id: &str) -> Option<(String, &'a mut Dataset)> {
+    // A fully qualified `username~name` (the client sends `username/name` so).
+    let id = id.split_once('~').map_or(id, |(_, name)| name);
     let id = if data.datasets.contains_key(id) {
         id.to_owned()
     } else {

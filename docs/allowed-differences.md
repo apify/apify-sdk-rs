@@ -1,6 +1,17 @@
 # Allowed differences from the JS SDK
 
-Behavior that intentionally differs from the JS SDK (`apify` on npm). Everything else should match.
+This file lists every difference between the Apify SDK for Rust and the JS SDK (`apify` on npm).
+The Rust SDK follows the JS SDK exactly, unless one of these holds:
+
+1. **It is a decided optimization**, which makes runs cheaper or faster. These are under
+   [Optimizations](#optimizations), each with its reason.
+2. **The JS behavior is very likely a bug**, especially when JS does not document it. These are
+   under [Probable JS bugs](#probable-js-bugs), so that they can be reported and fixed there.
+3. **The same thing in Rust would be extremely convoluted, and there is a much better idiomatic
+   solution.** These should be rare. They are under [The Rust API](#the-rust-api).
+4. **It is an explicit extra feature.** These are under [Extras](#extras).
+
+Any other difference is a parity bug, to fix.
 
 ## Optimizations
 
@@ -49,10 +60,11 @@ These differences exist to make runs cheaper or faster.
   it, it is used on the platform from the start; if the listing fails, too. Nothing else tells a
   restarted run apart. A short run that is resurrected starts its queue over, as nothing of it
   was stored. Named, aliased and shared queues are on the platform from the start.
-- **Buffered pushes (extra).** `Actor::push_data_buffered`, `push_data_and_charge_buffered` and
-  `push_data_buffered_with` store the items pushed within 0.5 s of each other
-  (`InitOptions::push_buffer_window`) with one request, and charge them with one charge call per
-  event; the JS SDK stores and charges every push on its own. The first 20 pushes of the run
+- **Buffered pushes.** `Actor::push_data_buffered`, `push_data_and_charge_buffered` and
+  `push_data_buffered_with`, which an Actor uses instead of the pushes JS has, batch the items:
+  a batch is stored 0.5 s after its first push (`InitOptions::push_buffer_window`), or as soon
+  as it holds 9 MB of items, with one request, and charged with one charge call per event; the
+  JS SDK stores and charges every push on its own. The first 20 pushes of the run
   (`InitOptions::unbuffered_first_pushes`) are stored at once, so that the first results, and all
   of a short run's, come without the delay. The budget is reserved at once, and
   the returned `BufferedPush` can be awaited for what was stored. Buffered items are stored on
@@ -76,10 +88,12 @@ These differences exist to make runs cheaper or faster.
   changes in the meantime is not. The JS SDK reads each when asked.
 - **Status messages can be set in the background.** `Actor::set_status_message_in_background` is
   `Actor.setStatusMessage(...)` without `await`: the message is logged at once and the run updated
-  later. Updates are sent one at a time in the order they were made, and an update is dropped when
-  a later one was sent already (in JS, concurrent updates can land in any order); `exit` waits for
-  them before the terminal status message. The 1 s timeout of an update starts once it is its
-  turn, not when it was made.
+  later. The updates in the background, these and the crawlers' status messages, are sent one at
+  a time in the order they were made, and one is dropped when a later update was sent already (in
+  JS, concurrent updates can land in any order); `exit` waits for them before the terminal status
+  message. The 1 s timeout of such an update starts once it is its turn, not when it was made. An
+  awaited `Actor::set_status_message` is sent at once with its own 1 s timeout, as in JS, and the
+  background updates made before it are dropped.
 - **Charges are sent outside the charging lock.** A charge is counted against the budget in one
   short critical section and sent to the platform after, so concurrent pushes and charges do not
   wait for each other's API calls (JS holds its charge lock across the call). Charge calls can
@@ -90,36 +104,6 @@ These differences exist to make runs cheaper or faster.
   at the same time, only when the environment has no pricing or the run may be multi-tenant (an
   empty pricing). Both are kept: `Actor::get_current_run` returns the run that charging read, and
   fetches it on first use otherwise, as `Actor.getCurrentRun()` does.
-
-## Configuration
-
-- **"At home" has one source.** The JS SDK reads `APIFY_IS_AT_HOME` both through `Configuration`
-  (coerced like a boolean, so `0` and `false` are false) and directly with `!!process.env[...]` (so
-  any non-empty value is true). Here it is always `Configuration::is_at_home`.
-- **A port over 65535 is an invalid setting.** Invalid numbers and dates fail as in JS:
-  `Configuration::try_from_env` returns a `ConfigurationError`, `Actor::init` fails with it, and
-  `Configuration::from_env` panics. A port such as `APIFY_CONTAINER_PORT=70000` is one of them,
-  where JS takes it and fails only when it listens. Dates are read as RFC 3339, which the platform
-  sets, where JS takes anything `Date` parses.
-
-## Storages
-
-- **Listed keys have an empty content type.** The API does not report content types when it lists
-  the keys of a key-value store. The JS SDK leaves the field undefined; crawlee-rs requires a
-  string, so it is empty.
-
-## Actor lifecycle
-
-- **The final status message is awaited.** The JS SDK gives the request that sets the terminal
-  status message 1 ms before exiting. Here it gets up to 1 s (the status message timeout), since
-  a process exit in Rust cuts off requests in flight.
-- **A second `exit` waits for the first.** In the JS SDK, an `exit` called while another is in
-  progress returns at once, and the process lives on until the first one ends it. Here returning
-  could end `main` and drop the tokio runtime mid-teardown, so the second call waits instead (for
-  ever, when the first one exits the process).
-- **A charge count cannot be negative.** `ChargeOptions::count` is a `u64`. A count of 0 is
-  ignored as JS ignores a non-positive one: nothing is sent or counted, and its idempotency key
-  is not kept.
 
 ## Probable JS bugs
 
@@ -132,11 +116,17 @@ These differences exist to make runs cheaper or faster.
   error of the storage teardown is swallowed by the `catch` around the teardown, and the process
   exits at once, without the terminal status message. Here the error is logged and the status
   message is set. On the timeout, neither SDK sets it.
-- **A malformed local `actor.json` or input schema is ignored.** JS's `getInput` throws the raw
-  `SyntaxError` of `JSON.parse`, or a `TypeError` for a schema without `properties`. Here such a
-  file counts as missing (when `actor.json` declares a schema that cannot be read, with JS's
-  warning that the input will be missing its defaults), and a schema without `properties` has no
-  defaults.
+- **"At home" has one source.** The JS SDK reads `APIFY_IS_AT_HOME` both through `Configuration`
+  (coerced like a boolean, so `0` and `false` are false) and directly with `!!process.env[...]` (so
+  any non-empty value is true), so with `APIFY_IS_AT_HOME=0` parts of the SDK think the run is on
+  the platform and others do not. Here it is always `Configuration::is_at_home`.
+- **A port over 65535 is an invalid setting.** Invalid numbers fail as in JS:
+  `Configuration::try_from_env` returns a `ConfigurationError`, `Actor::init` fails with it, and
+  `Configuration::from_env` panics. A port such as `APIFY_CONTAINER_PORT=70000` is one of them,
+  where JS takes it, though it rejects the other invalid numbers, and fails only when it listens.
+- **A local input schema without `properties` has no defaults.** JS's `getInput` throws a
+  `TypeError` for it (`Object.entries(undefined)`). A malformed `actor.json` or schema file fails
+  as in JS.
 - **Removing listeners needs their id.** In JS, `Actor.off(event)` without a listener removes
   every listener of the event, the SDK's own included (the graceful `aborting`/`migrating`
   handlers and the status message forwarder). Here `Actor::off` takes the `ActorListenerId` that
@@ -147,20 +137,52 @@ These differences exist to make runs cheaper or faster.
 - **Shared request queues can prolong locks.** `extend_request_processing_time` prolongs the
   platform lock of a request in progress; the JS SDK never prolongs locks, so a request that takes
   longer than the lock can be taken by another consumer.
-- **Requests added as handled stay handled.** A request added with `handled_at` set does not
-  enter the local head, and counts as handled in the queue's counters, as the platform counts it.
+- **Requests added as handled are left out of the local head.** Neither SDK processes them. In
+  JS, such a request enters the local head of a queue, so `isEmpty()` and `isFinished()` report
+  `false` until a fetch drains it from the head, and the queue's estimate of handled requests
+  leaves it out. Here it does not enter the head, and counts as handled, as the platform counts
+  it.
 
 ## The Rust API
 
 These follow from Rust's types, or keep the API idiomatic where JS's shape would not be.
 
-- **Storages are opened by `StorageIdentifier`.** JS takes `{ id }`, `{ name }` or `{ alias }`, or
-  a bare string that is tried as an id, then as a name. Here there is no bare string: the caller
-  says which it is (`StorageIdentifier::id`, `::name`, `::alias`, `Default`).
-- **The Actor's functions panic before `Actor::init()`.** Calling them first is a bug in the code;
-  the JS SDK warns and continues with an uninitialized Actor, and a later `init()` throws after any
-  call that warned. `Actor::on` and `Actor::off` are the exception: as in JS, listeners added
-  before `init` are queued and attached by it.
+- **`Actor::open_*` take a `StorageIdentifier`.** JS takes `{ id }`, `{ name }` or `{ alias }`, or
+  a bare string that is tried as an id or a fully qualified `username/name`, then as a name. The
+  Actor's functions take no bare string: the caller says which it is (`StorageIdentifier::id`,
+  `::name`, `::alias`, `Default`); a fully qualified name is an id
+  (`StorageIdentifier::id("user/name")`).
+  crawlee-rs's own bare strings (`StorageRef::IdOrName`, as `Dataset::open("...")` takes) are
+  resolved as in JS.
+- **The functions that JS warns about before `Actor.init()` panic.** Those that call
+  `ensureActorInit` in JS (`push_data`, `open_dataset`, `get_value`, `set_value`, `get_input`,
+  `open_key_value_store`, `open_request_queue`, `charge`, `get_charging_manager`, `use_state`,
+  `set_status_message`, `reboot`, `exit`), and the others that use the run's
+  storages, events or services: calling them first is a bug in the code. The JS SDK warns and
+  continues with an uninitialized Actor, and a later `init()` throws after any call that warned.
+  The functions JS lets run without a warning (`configuration`, `client`, `new_client`,
+  `is_at_home`, `call`, `start`, `call_task`, `start_task`, `abort`, `metamorph`, `add_webhook`,
+  `get_current_run`, `create_proxy_configuration`, …) work before `init`, on the configuration
+  from the environment, as in JS, and the runs they start are not tracked. `child_runs` returns no
+  runs, as JS's does after its warning. `Actor::on` and `Actor::off` work too: as in JS, listeners
+  added before `init` are queued and attached by it.
+- **Dates are read as RFC 3339.** The dates of the configuration (`ACTOR_STARTED_AT` and
+  `ACTOR_TIMEOUT_AT`, or their `APIFY_` names) are `chrono` dates read as RFC 3339, which the
+  platform sets; one that is not RFC 3339 fails as an invalid setting. JS takes anything its `Date` parses, a format of
+  the JS runtime that a Rust parser would have to reproduce.
+- **Listed keys have an empty content type.** The API does not report content types when it lists
+  the keys of a key-value store. The JS SDK leaves the field undefined; crawlee-rs requires a
+  string, so it is empty.
+- **The final status message is awaited.** The JS SDK gives the request that sets the terminal
+  status message 1 ms before exiting. Here it gets up to 1 s (the status message timeout), since
+  a process exit in Rust cuts off requests in flight.
+- **A second `exit` waits for the first.** In the JS SDK, an `exit` called while another is in
+  progress returns at once, and the process lives on until the first one ends it. Here returning
+  could end `main` and drop the tokio runtime mid-teardown, so the second call waits instead (for
+  ever, when the first one exits the process).
+- **A charge count cannot be negative.** `ChargeOptions::count` is a `u64`. A count of 0 is
+  ignored as JS ignores a non-positive one: nothing is sent or counted, and its idempotency key
+  is not kept.
 - **A second `init` during the first waits for it.** JS's returns at once, while the Actor is
   still being initialized.
 - **Logging goes through `tracing`.** `log::init` installs a `tracing` subscriber at the level of
@@ -204,6 +226,8 @@ These follow from Rust's types, or keep the API idiomatic where JS's shape would
   afterwards cannot keep the items and their charges within one budget.
 - **Starts that wait for capacity.** With `wait_for_capacity` in the options of a start or a
   call, a start the platform refuses for lack of memory or Actor jobs on the account waits and is
-  tried again, as `apify-orchestrator` does, instead of failing. The starts with this option go one at a time.
-  It is off by default.
+  tried again, as `apify-orchestrator` does, instead of failing. The starts with this option go
+  one at a time. After a refusal, none of them is tried for 10 s, then every second. Once the run
+  is aborting, migrating or exiting, the waiting starts fail. A call that returns the run recorded
+  under its `run_name` starts nothing, so it does not wait. It is off by default.
 - **Debug logs of each API call** have no JS counterpart.

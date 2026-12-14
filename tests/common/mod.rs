@@ -22,6 +22,8 @@ pub const DEFAULT_DATASET: &str = "default-dataset";
 pub const DEFAULT_STORE: &str = "default-store";
 pub const DEFAULT_QUEUE: &str = "default-queue";
 pub const TOKEN: &str = "test-token";
+/// The username of the owner of the storages, which their fully qualified names start with.
+pub const USERNAME: &str = "some-user";
 
 #[derive(Default)]
 struct Dataset {
@@ -400,10 +402,12 @@ fn data_created(value: Value) -> Response {
 }
 
 fn find_dataset<'a>(data: &'a mut Data, id: &str) -> Option<(String, &'a mut Dataset)> {
+    // By its id or its fully qualified name (`username~name` in the path), never by a plain name.
     let id = if data.datasets.contains_key(id) {
         id.to_owned()
     } else {
-        data.datasets.iter().find(|(_, d)| d.name.as_deref() == Some(id))?.0.clone()
+        let name = id.strip_prefix(USERNAME)?.strip_prefix('~')?;
+        data.datasets.iter().find(|(_, d)| d.name.as_deref() == Some(name))?.0.clone()
     };
     let dataset = data.datasets.get_mut(&id)?;
     Some((id, dataset))

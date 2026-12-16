@@ -76,8 +76,8 @@ pub struct InitOptions {
     /// moved to the platform with what it holds, so that a short run makes one request queue API
     /// call (a listing of one request, made during `init`, which finds whether the queue holds
     /// requests already, as in a resumed run), and its queue stays empty in the Apify console. It
-    /// moves at once when the run migrates or is aborted, and on exit if requests are left in it.
-    /// `None`: on the platform from the start. 30 s by default. See
+    /// moves at once when the run migrates or is aborted. Requests left in memory when the run
+    /// exits are not written. `None`: on the platform from the start. 30 s by default. See
     /// [`ApifyStorageBackend::spill_default_request_queue_after`].
     pub spill_request_queue_after: Option<Duration>,
     /// Record the child runs started by [`Actor::start`], [`Actor::call`], [`Actor::start_task`]
@@ -215,10 +215,12 @@ struct Inner {
     push_buffer: Arc<PushBuffer>,
 }
 
-/// The status message updates of the run: sent one at a time, in the order they were made, so
-/// that an update never overwrites a later one.
+/// The status message updates of the run. Those in the background (the crawler's status and
+/// [`Actor::set_status_message_in_background`]) are sent one at a time, in the order they were
+/// made, so that one never overwrites a later one; an awaited one is sent right away.
 #[derive(Default)]
 struct StatusMessages {
+    /// Held while an update in the background is sent: those go one at a time.
     sending: tokio::sync::Mutex<()>,
     /// The number of the last update made, and of the last one sent.
     made: AtomicU64,
@@ -247,8 +249,16 @@ struct StatusMessages {
 ///
 /// # Panics
 ///
-/// The functions that use the run panic when the Actor was not initialized: that is a bug in the
-/// code, not a condition to handle.
+/// The functions that use the run's storages, events, services or charging panic when the Actor
+/// was not initialized: that is a bug in the code, not a condition to handle (JS warns, and uses
+/// the storages anyway). Those that JS lets run before `Actor.init()` without a warning
+/// ([`configuration`](Actor::configuration), [`client`](Actor::client),
+/// [`new_client`](Actor::new_client), [`is_at_home`](Actor::is_at_home), [`call`](Actor::call),
+/// [`start`](Actor::start), [`call_task`](Actor::call_task), [`start_task`](Actor::start_task),
+/// [`abort`](Actor::abort), [`metamorph`](Actor::metamorph), [`add_webhook`](Actor::add_webhook),
+/// [`get_current_run`](Actor::get_current_run), [`create_proxy_configuration`](Actor::create_proxy_configuration)
+/// and the like) use the configuration from the environment until then, and the runs they start
+/// are not tracked.
 pub enum Actor {}
 
 static STATE: OnceLock<Inner> = OnceLock::new();
@@ -269,6 +279,40 @@ struct Listeners {
 }
 
 static LISTENERS: Mutex<Listeners> = Mutex::new(Listeners { next_id: 0, pending: Vec::new(), attached: Vec::new() });
+
+/// What the functions that JS lets run before `init` use until then (the default Actor instance
+/// of JS, which exists before `Actor.init()`): the configuration from the environment, its client,
+/// and a child run tracker that tracks nothing.
+struct PreInit {
+    configuration: Arc<Configuration>,
+    client: ApifyClient,
+    charging: Arc<ChargingManager>,
+    child_runs: Arc<ChildRunTracker>,
+}
+
+static PRE_INIT: OnceLock<PreInit> = OnceLock::new();
+
+fn pre_init() -> &'static PreInit {
+    PRE_INIT.get_or_init(|| {
+        let configuration = Arc::new(
+            Configuration::try_from_env().unwrap_or_else(|err| panic!("The Actor's configuration is invalid: {err}")),
+        );
+        let client = new_client(&configuration, None, RateLimitCounter::default());
+        // Never opened: the tracker is not configured, so it records nothing. Separate parts, so
+        // that nothing is installed as a process-wide service before `init`.
+        let services = Services::from_parts(
+            configuration.crawlee.clone(),
+            Arc::new(crawlee::core::MemoryStorageBackend::new()),
+            EventManager::new(configuration.crawlee.persist_state_interval),
+        );
+        PreInit {
+            charging: Arc::new(ChargingManager::new(configuration.clone(), client.clone())),
+            child_runs: Arc::new(ChildRunTracker::new(services, client.clone())),
+            configuration,
+            client,
+        }
+    })
+}
 
 /// The state of the initialized Actor.
 fn state() -> &'static Inner {
@@ -640,18 +684,25 @@ impl Actor {
         state().handlers.lock().graceful = vec![aborting, migrating];
     }
 
+    /// The configuration of the run. Before [`init`](Self::init), the one from the environment.
     pub fn configuration() -> &'static Arc<Configuration> {
-        &state().configuration
+        match STATE.get() {
+            Some(state) => &state.configuration,
+            None => &pre_init().configuration,
+        }
     }
 
     /// The API client of the run, authenticated with `APIFY_TOKEN`.
     pub fn client() -> &'static ApifyClient {
-        &state().client
+        match STATE.get() {
+            Some(state) => &state.client,
+            None => &pre_init().client,
+        }
     }
 
     /// A client authenticated with another token.
     pub fn new_client(token: &str) -> ApifyClient {
-        new_client(&state().configuration, Some(token), RateLimitCounter::default())
+        new_client(Self::configuration(), Some(token), RateLimitCounter::default())
     }
 
     /// A builder of a client for the run's API, for other client options than the token
@@ -663,7 +714,7 @@ impl Actor {
     /// let client = Actor::new_client_builder().max_retries(2).build();
     /// ```
     pub fn new_client_builder() -> apify_client::ApifyClientBuilder {
-        crate::client::new_client_builder(&state().configuration, RateLimitCounter::default())
+        crate::client::new_client_builder(Self::configuration(), RateLimitCounter::default())
     }
 
     /// The services of the run, which crawlers use by default.
@@ -701,8 +752,12 @@ impl Actor {
         }
     }
 
+    /// The child run tracker; before [`init`](Self::init), one that tracks nothing.
     pub(crate) fn child_run_tracker() -> &'static Arc<ChildRunTracker> {
-        &state().child_runs
+        match STATE.get() {
+            Some(state) => &state.child_runs,
+            None => &pre_init().child_runs,
+        }
     }
 
     pub fn events() -> &'static EventManager {
@@ -710,7 +765,7 @@ impl Actor {
     }
 
     pub fn is_at_home() -> bool {
-        state().configuration.is_at_home
+        Self::configuration().is_at_home
     }
 
     /// Ends the run: stops the events (after a final `PersistState`), waits for their listeners,
@@ -841,8 +896,12 @@ impl Actor {
         }
     }
 
+    /// Sets the status message right away, with a timeout of its own, as JS does: not after the
+    /// updates in the background, which it makes stale instead.
     async fn update_run_status_message(message: &str, is_terminal: bool) -> Option<ActorRun> {
-        Self::send_status_message(Self::next_status_message_number(), message, is_terminal).await
+        let number = Self::next_status_message_number();
+        state().status_messages.sent.fetch_max(number, Ordering::AcqRel);
+        Self::put_status_message(message, is_terminal).await
     }
 
     /// The number of a new status message update, which orders it after those made before.
@@ -850,17 +909,23 @@ impl Actor {
         state().status_messages.made.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// Sends the `number`-th status message update, unless a later one was sent already. Best
-    /// effort: a failure or a slow API is only logged.
+    /// Sends the `number`-th status message update in the background, after the background
+    /// updates made before it, unless a later one was sent already.
     async fn send_status_message(number: u64, message: &str, is_terminal: bool) -> Option<ActorRun> {
-        let run_id = state().configuration.actor_run_id.as_ref()?;
+        state().configuration.actor_run_id.as_ref()?;
         let messages = &state().status_messages;
         let _sending = messages.sending.lock().await;
-        if messages.sent.load(Ordering::Acquire) > number {
+        if messages.sent.fetch_max(number, Ordering::AcqRel) > number {
             tracing::debug!("Not setting the status message \"{message}\": a later one was set already");
             return None;
         }
-        messages.sent.store(number, Ordering::Release);
+        Self::put_status_message(message, is_terminal).await
+    }
+
+    /// Updates the status message of the run, for at most a second. Best effort: a failure or a
+    /// slow API is only logged.
+    async fn put_status_message(message: &str, is_terminal: bool) -> Option<ActorRun> {
+        let run_id = state().configuration.actor_run_id.as_ref()?;
         let body = serde_json::json!({ "statusMessage": message, "isStatusMessageTerminal": is_terminal });
         let run = state().client.run(run_id.clone());
         match tokio::time::timeout(STATUS_MESSAGE_TIMEOUT, run.update(&body)).await {
@@ -897,15 +962,23 @@ impl Actor {
             tracing::debug!("Actor is already rebooting, skipping the additional reboot call.");
             return Ok(());
         }
-        // The container is killed: save the state and pause the crawlers first. A listener that
-        // panics only ends its own task.
+        // The container is killed: save the state and pause the crawlers first. The listeners are
+        // called directly, and only these calls are waited for, not those of earlier events. A
+        // listener that panics only ends its own task.
         let events = Self::events();
-        events.emit(Event::PersistState { is_migrating: true });
-        events.emit(Event::Migrating);
-        if tokio::time::timeout(options.timeout, events.wait_for_all_listeners_to_complete()).await.is_err() {
+        let calls: Vec<_> = [Event::PersistState { is_migrating: true }, Event::Migrating]
+            .into_iter()
+            .flat_map(|event| events.listeners(event.kind()).into_iter().map(move |listener| listener(event.clone())))
+            .map(|call| async move {
+                if let Err(err) = tokio::spawn(call).await {
+                    tracing::error!("A pre-reboot event listener failed: {err}");
+                }
+            })
+            .collect();
+        if tokio::time::timeout(options.timeout, futures_util::future::join_all(calls)).await.is_err() {
             tracing::warn!(
-                timeout_secs = options.timeout.as_secs_f64(),
-                "Pre-reboot event listeners did not finish in time, proceeding with the reboot"
+                "Pre-reboot event listeners did not finish within {} seconds, proceeding with the reboot",
+                crate::js::number::js_number_to_string(options.timeout.as_secs_f64())
             );
         }
 
@@ -978,7 +1051,10 @@ impl Actor {
     /// the Actor, so use `Actor::client().run(id).get()` for fresh data such as the run status.
     /// `None` when not running on the Apify platform.
     pub async fn get_current_run() -> Result<Option<ActorRun>, apify_client::ApifyClientError> {
-        state().charging.current_run().await
+        match STATE.get() {
+            Some(state) => state.charging.current_run().await,
+            None => pre_init().charging.current_run().await,
+        }
     }
 
     /// Pushes one item (an object) or several (an array) to the default dataset. Under
@@ -1268,7 +1344,7 @@ impl Actor {
             .into());
         };
         let input = Self::decrypt_secrets(input)?;
-        Ok(Self::fix_google_sheets_urls(Self::with_schema_defaults(input)))
+        Ok(Self::fix_google_sheets_urls(Self::with_schema_defaults(input)?))
     }
 
     /// Google Sheets sharing links in `requestsFromUrl` entries (from the "Link remote text file"
@@ -1324,12 +1400,13 @@ impl Actor {
     }
 
     /// The platform applies the defaults itself.
-    fn with_schema_defaults(input: Input) -> Input {
-        let Input::Json(Value::Object(object)) = input else { return input };
+    /// Locally, a malformed `.actor/actor.json` or schema file fails, as in JS.
+    fn with_schema_defaults(input: Input) -> Result<Input, ActorInputError> {
+        let Input::Json(Value::Object(object)) = input else { return Ok(input) };
         if state().configuration.is_at_home || object.is_empty() {
-            return Input::Json(Value::Object(object));
+            return Ok(Input::Json(Value::Object(object)));
         }
-        match crate::input::read_input_schema(&working_directory()) {
+        Ok(match crate::input::read_input_schema(&working_directory())? {
             InputSchema::Found(schema) => Input::Json(Value::Object(crate::input::apply_defaults(object, &schema))),
             InputSchema::NotDefined => Input::Json(Value::Object(object)),
             InputSchema::Missing => {
@@ -1339,7 +1416,7 @@ impl Actor {
                 );
                 Input::Json(Value::Object(object))
             }
-        }
+        })
     }
 }
 

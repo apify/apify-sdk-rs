@@ -643,7 +643,7 @@ dependencies = [
 [[package]]
 name = "crawlee"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#14c84f00a822e3ce1d1c05881e63c8135e68ad3c"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fevent-listeners#4958ce13c0b365805627ea8a4d6bc5a991b3fca5"
 dependencies = [
  "crawlee-basic",
  "crawlee-core",
@@ -656,7 +656,7 @@ dependencies = [
 [[package]]
 name = "crawlee-basic"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#14c84f00a822e3ce1d1c05881e63c8135e68ad3c"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fevent-listeners#4958ce13c0b365805627ea8a4d6bc5a991b3fca5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -688,13 +688,14 @@ dependencies = [
 [[package]]
 name = "crawlee-core"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#14c84f00a822e3ce1d1c05881e63c8135e68ad3c"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fevent-listeners#4958ce13c0b365805627ea8a4d6bc5a991b3fca5"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "crawlee-http-client",
  "crawlee-storage",
  "crawlee-utils",
  "fancy-regex",
@@ -719,7 +720,7 @@ dependencies = [
 [[package]]
 name = "crawlee-http"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#14c84f00a822e3ce1d1c05881e63c8135e68ad3c"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fevent-listeners#4958ce13c0b365805627ea8a4d6bc5a991b3fca5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -751,7 +752,7 @@ dependencies = [
 [[package]]
 name = "crawlee-http-client"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#14c84f00a822e3ce1d1c05881e63c8135e68ad3c"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fevent-listeners#4958ce13c0b365805627ea8a4d6bc5a991b3fca5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -792,7 +793,7 @@ dependencies = [
 [[package]]
 name = "crawlee-utils"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#14c84f00a822e3ce1d1c05881e63c8135e68ad3c"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fevent-listeners#4958ce13c0b365805627ea8a4d6bc5a991b3fca5"
 dependencies = [
  "chrono",
  "fancy-regex",

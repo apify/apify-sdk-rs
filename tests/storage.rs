@@ -320,6 +320,22 @@ async fn aliases_declared_in_the_actor_schema_and_off_the_platform() {
     assert!(!backend.storage_exists(DEFAULT_DATASET, StorageKind::Dataset).await.unwrap());
 }
 
+/// A fully qualified `username/name` finds the storage, which is then opened by it, as in JS.
+#[tokio::test]
+async fn a_storage_is_opened_by_its_fully_qualified_name() {
+    use crawlee::core::StorageBackend as _;
+    let api = FakeApi::start().await;
+    let services = Services::new(Arc::new(ApifyStorageBackend::new(configuration(&api, true))));
+    let named = services.open_dataset(&StorageIdentifier::name("things")).await.unwrap();
+    let named_id = named.get_info().await.unwrap().id;
+
+    let backend = ApifyStorageBackend::new(configuration(&api, true));
+    assert!(backend.storage_exists("someone/things", StorageKind::Dataset).await.unwrap());
+    let qualified = services.open_dataset(&StorageIdentifier::id("someone/things")).await.unwrap();
+    qualified.push_data(&serde_json::json!({ "n": 1 })).await.unwrap();
+    assert_eq!(named.get_info().await.unwrap().item_count, 1, "{named_id} got the item");
+}
+
 #[tokio::test]
 async fn request_queue_serves_its_own_requests_from_the_local_cache() {
     let api = FakeApi::start().await;

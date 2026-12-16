@@ -29,6 +29,7 @@ use tokio::time::Instant;
 /// The key of the child run registry in the default key-value store.
 pub const CHILD_RUNS_KVS_KEY: &str = "APIFY_ACTOR_CHILD_RUNS";
 const RUN_KEY_PREFIX: &str = "run:";
+const NAME_KEY_PREFIX: &str = "name:";
 
 const ACTIVE_STATUSES: [&str; 4] = ["READY", "RUNNING", "ABORTING", "TIMING-OUT"];
 const ABORTED_STATUSES: [&str; 2] = ["ABORTING", "ABORTED"];
@@ -46,6 +47,11 @@ pub const EXCESSIVE_CHILD_RUNS_THRESHOLD: usize = 50;
 const STATUS_MAX_AGE: Duration = Duration::from_secs(10);
 /// How often a start waiting for a concurrency slot counts the active runs again.
 const CONCURRENCY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How many times a run recorded under a run name that the API does not find is fetched again
+/// before a new run replaces it. A run started moments ago may not be on every API replica yet.
+const NOT_FOUND_RETRIES: usize = 12;
+const NOT_FOUND_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The API's refusals of a start for lack of memory or Actor jobs on the account, which
 /// [`CapacityQueue`] retries.
@@ -72,6 +78,9 @@ struct ChildRunRecord {
     /// Last status observed by this run. It can be out of date.
     status: String,
     abort_with_parent: bool,
+    /// Identifies the Actor or task, input and run options of a run recorded under a run name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checksum: Option<String>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -81,6 +90,8 @@ struct ChildRunRecord {
 pub struct ChildRunClient {
     pub run_id: String,
     pub client: RunClient,
+    /// The run name of the call that recorded the run, if it had one.
+    pub run_name: Option<String>,
     /// Whether the run is aborted together with this run, as recorded at the time of the call.
     pub abort_with_parent: bool,
 }
@@ -115,6 +126,110 @@ impl TrackingOptions {
         }
         Ok(())
     }
+}
+
+/// What a child run is started with, for the checksum of a run name: the Actor or task, the input
+/// as it is sent, and the run options that the checksum covers.
+pub(crate) struct ChildRunRequest<'a> {
+    /// `actor` or `task`.
+    pub kind: &'static str,
+    pub id: &'a str,
+    /// The input, as JSON; `None` without one.
+    pub input: Option<Value>,
+    pub content_type: Option<&'a str>,
+    pub build: Option<&'a str>,
+    pub force_permission_level: Option<&'a str>,
+    pub webhooks: Option<&'a [Value]>,
+}
+
+/// Whether `run_name` has 1 to 63 letters, digits, `_` or `-`.
+fn is_valid_run_name(run_name: &str) -> bool {
+    (1..=63).contains(&run_name.len())
+        && run_name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// Serializes a JSON value as canonical JSON (RFC 8785), whose keys are sorted by their UTF-16 code
+/// units, and whose numbers are written as JS writes them.
+fn canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(members) => {
+            let mut keys: Vec<&String> = members.keys().collect();
+            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push(':');
+                canonical_json(&members[key], out);
+            }
+            out.push('}');
+        }
+        Value::Number(number) => match number.as_f64() {
+            Some(float) if number.is_f64() => out.push_str(&crate::js::number::js_number_to_string(float)),
+            _ => out.push_str(&number.to_string()),
+        },
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// The object without its `null` members.
+fn without_null_fields(value: &Value) -> Value {
+    match value {
+        Value::Object(members) => Value::Object(
+            members.iter().filter(|(_, value)| !value.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Hashes the Actor or task, the input, and the `build`, `force_permission_level` and `webhooks`
+/// options, as the API client sends them (`checksumRequest` in JS). An input that is not sent as
+/// JSON, under a content type other than JSON, is left out.
+fn checksum_request(request: &ChildRunRequest<'_>, run_name: &str) -> String {
+    use sha2::Digest;
+
+    let mut checked = Map::new();
+    checked.insert("id".to_owned(), Value::from(request.id));
+    checked.insert("type".to_owned(), Value::from(request.kind));
+    let is_json =
+        request.content_type.is_none_or(|content_type| content_type.to_lowercase().contains("application/json"));
+    match &request.input {
+        Some(_) if !is_json => tracing::warn!(
+            "The input of child run \"{run_name}\" is not JSON, so it could not be checked against the recorded run."
+        ),
+        Some(input) if !input.is_null() => {
+            checked.insert("input".to_owned(), input.clone());
+        }
+        _ => {}
+    }
+    let mut options = Map::new();
+    if let Some(build) = request.build {
+        options.insert("build".to_owned(), Value::from(build));
+    }
+    if let Some(level) = request.force_permission_level {
+        options.insert("forcePermissionLevel".to_owned(), Value::from(level));
+    }
+    if let Some(webhooks) = request.webhooks.filter(|webhooks| !webhooks.is_empty()) {
+        options.insert("webhooks".to_owned(), webhooks.iter().map(without_null_fields).collect());
+    }
+    if !options.is_empty() {
+        checked.insert("options".to_owned(), Value::Object(options));
+    }
+    let mut canonical = String::new();
+    canonical_json(&Value::Object(checked), &mut canonical);
+    sha2::Sha256::digest(canonical.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn status(run: &ActorRun) -> &str {
@@ -162,6 +277,9 @@ pub(crate) struct ChildRunTracker {
     pending_start_requests: AtomicUsize,
     /// One start at a time is admitted, so that it is counted before the next one checks the limit.
     admission: tokio::sync::Mutex<()>,
+    /// Makes the calls with the same run name wait for each other. A lock is dropped once no call
+    /// holds it or waits for it.
+    name_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Set once this run starts aborting its child runs, after which no run with
     /// `abort_with_parent` is started.
     aborting: AtomicBool,
@@ -177,6 +295,24 @@ struct PendingStart<'a>(&'a AtomicUsize);
 impl Drop for PendingStart<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The lock of a run name, dropped from the tracker once no call holds it or waits for it.
+struct NameLock<'a> {
+    locks: &'a Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    key: String,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for NameLock<'_> {
+    fn drop(&mut self) {
+        let mut locks = self.locks.lock();
+        // The map, this guard and the guard's own handle: no other call holds or waits for it.
+        if Arc::strong_count(&self.lock) <= 3 {
+            locks.remove(&self.key);
+        }
     }
 }
 
@@ -210,6 +346,7 @@ impl ChildRunTracker {
             next_start: AtomicU64::new(0),
             pending_start_requests: AtomicUsize::new(0),
             admission: tokio::sync::Mutex::new(()),
+            name_locks: Mutex::default(),
             aborting: AtomicBool::new(false),
             aborted: tokio::sync::Mutex::new(false),
             capacity: CapacityQueue::default(),
@@ -230,19 +367,31 @@ impl ChildRunTracker {
     }
 
     /// Starts a child run with `start`, and records it before returning it. Waits for a slot
-    /// first, if the concurrency limit is set. `client` is the client `start` uses, `None` for the
-    /// default one.
+    /// first, if the concurrency limit is set. With `run_name`, returns the run recorded under the
+    /// name instead, if there is one. `client` is the client `start` uses, `None` for the default
+    /// one. `abort_with_parent` left out is `false` for a new run, and keeps the recorded value of a
+    /// returned one.
     pub(crate) async fn start_child_run<F, Fut>(
         &self,
         client: Option<&ApifyClient>,
-        abort_with_parent: bool,
+        abort_with_parent: Option<bool>,
+        run_name: Option<&str>,
+        request: &ChildRunRequest<'_>,
         start: F,
     ) -> ApifyClientResult<ActorRun>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = ApifyClientResult<ActorRun>>,
     {
-        if abort_with_parent {
+        if let Some(run_name) = run_name {
+            if !is_valid_run_name(run_name) {
+                return Err(invalid(format!(
+                    "`run_name` must have 1 to 63 letters, digits, `_` or `-`, got \"{run_name}\"."
+                )));
+            }
+            self.assert_enabled("`run_name`")?;
+        }
+        if abort_with_parent == Some(true) {
             self.assert_enabled("`abort_with_parent`")?;
             // A later process would abort the run with the default client.
             if client.is_some() {
@@ -255,7 +404,57 @@ impl ChildRunTracker {
             return start().await;
         }
         self.load().await?;
+        let Some(run_name) = run_name else {
+            return self.start_and_record(client, abort_with_parent.unwrap_or(false), start, None).await;
+        };
 
+        let key = format!("{NAME_KEY_PREFIX}{run_name}");
+        let checksum = checksum_request(request, run_name);
+        let _name_lock = self.lock_name(&key).await;
+        let Some(recorded) = self.registry.lock().runs.get(&key).cloned() else {
+            let named = Some((key, checksum));
+            return self.start_and_record(client, abort_with_parent.unwrap_or(false), start, named).await;
+        };
+        if recorded.checksum.as_deref() != Some(checksum.as_str()) {
+            return Err(invalid(format!(
+                "The run name \"{run_name}\" was already used for a different Actor, task, input or run options. Use \
+                 a unique `run_name` for each child run."
+            )));
+        }
+        let Some(run) = Self::get_recorded_run(client.unwrap_or(&self.default_client), &recorded.run_id).await? else {
+            tracing::warn!(run_id = %recorded.run_id, "Child run \"{run_name}\" was not found, starting a new one");
+            let named = Some((key, checksum));
+            return self.start_and_record(client, abort_with_parent.unwrap_or(false), start, named).await;
+        };
+
+        // A run marked only now could be missed by an abort that has read the registry already. A
+        // finished run needs no abort.
+        let marks_run = abort_with_parent == Some(true) && !recorded.abort_with_parent && is_active(status(&run));
+        if marks_run && self.aborting.load(Ordering::Acquire) {
+            return Err(invalid(
+                "A child run with `abort_with_parent` was not returned, because this run is being aborted or is \
+                 exiting.",
+            ));
+        }
+        self.set_client(&key, client);
+        let abort_with_parent = abort_with_parent.unwrap_or(recorded.abort_with_parent);
+        self.record(&key, ChildRunRecord { status: status(&run).to_owned(), abort_with_parent, ..recorded }).await;
+        Ok(run)
+    }
+
+    /// Starts a child run with `start` once the concurrency limit admits it, and records it under
+    /// the key of `named`, with its checksum, or under its run id.
+    async fn start_and_record<F, Fut>(
+        &self,
+        client: Option<&ApifyClient>,
+        abort_with_parent: bool,
+        start: F,
+        named: Option<(String, String)>,
+    ) -> ApifyClientResult<ActorRun>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ApifyClientResult<ActorRun>>,
+    {
         let (pending, in_flight) = {
             let _admission = self.admission.lock().await;
             self.wait_for_slot().await?;
@@ -277,19 +476,51 @@ impl ChildRunTracker {
         // The run is recorded right after this, so it never counts twice or not at all.
         drop(pending);
         let run = run?;
-        let key = format!("{RUN_KEY_PREFIX}{}", run.id);
-        if let Some(client) = client {
-            self.clients.lock().insert(key.clone(), client.clone());
-        }
+        let (key, checksum) = match named {
+            Some((key, checksum)) => (key, Some(checksum)),
+            None => (format!("{RUN_KEY_PREFIX}{}", run.id), None),
+        };
+        self.set_client(&key, client);
         let record = ChildRunRecord {
             run_id: run.id.clone(),
             status: status(&run).to_owned(),
             abort_with_parent,
+            checksum,
             extra: Map::new(),
         };
         self.record(&key, record).await;
         drop(in_flight);
         Ok(run)
+    }
+
+    /// Fetches a run recorded under a run name, trying again [`NOT_FOUND_RETRIES`] times at most
+    /// while it is not found.
+    async fn get_recorded_run(client: &ApifyClient, run_id: &str) -> ApifyClientResult<Option<ActorRun>> {
+        let mut run = client.run(run_id).get().await?;
+        for _ in 0..NOT_FOUND_RETRIES {
+            if run.is_some() {
+                break;
+            }
+            tokio::time::sleep(NOT_FOUND_RETRY_INTERVAL).await;
+            run = client.run(run_id).get().await?;
+        }
+        Ok(run)
+    }
+
+    /// Remembers the client a run was started or returned with, `None` for the default one.
+    fn set_client(&self, key: &str, client: Option<&ApifyClient>) {
+        let mut clients = self.clients.lock();
+        match client {
+            Some(client) => clients.insert(key.to_owned(), client.clone()),
+            None => clients.remove(key),
+        };
+    }
+
+    /// Holds the lock of the run name under `key` until the returned guard is dropped.
+    async fn lock_name(&self, key: &str) -> NameLock<'_> {
+        let lock = self.name_locks.lock().entry(key.to_owned()).or_default().clone();
+        let guard = lock.clone().lock_owned().await;
+        NameLock { locks: &self.name_locks, key: key.to_owned(), lock, _guard: guard }
     }
 
     /// Records the latest observed status of a child run.
@@ -298,9 +529,15 @@ impl ChildRunTracker {
             return Ok(());
         }
         self.load().await?;
-        let key = format!("{RUN_KEY_PREFIX}{}", run.id);
-        let recorded = self.registry.lock().runs.get(&key).cloned();
-        if let Some(recorded) = recorded {
+        let recorded = {
+            let registry = self.registry.lock();
+            registry
+                .runs
+                .iter()
+                .find(|(_, record)| record.run_id == run.id)
+                .map(|(key, record)| (key.clone(), record.clone()))
+        };
+        if let Some((key, recorded)) = recorded {
             self.record(&key, ChildRunRecord { status: status(run).to_owned(), ..recorded }).await;
         }
         Ok(())
@@ -323,6 +560,7 @@ impl ChildRunTracker {
             .map(|(key, record)| ChildRunClient {
                 run_id: record.run_id.clone(),
                 client: clients.get(key).unwrap_or(&self.default_client).run(record.run_id.clone()),
+                run_name: key.strip_prefix(NAME_KEY_PREFIX).map(str::to_owned),
                 abort_with_parent: record.abort_with_parent,
             })
             .collect())
@@ -655,6 +893,16 @@ mod tests {
         Arc::new(tracker)
     }
 
+    const REQUEST: ChildRunRequest<'static> = ChildRunRequest {
+        kind: "actor",
+        id: "user/a",
+        input: None,
+        content_type: None,
+        build: None,
+        force_permission_level: None,
+        webhooks: None,
+    };
+
     const TRACKING: TrackingOptions = TrackingOptions {
         track_child_runs: true,
         disable_excessive_child_run_warning: false,
@@ -693,9 +941,9 @@ mod tests {
         });
         store.set_value(CHILD_RUNS_KVS_KEY, &earlier).await.unwrap();
 
-        tracker.start_child_run(None, true, || async { Ok(run("r1")) }).await.unwrap();
+        tracker.start_child_run(None, Some(true), None, &REQUEST, || async { Ok(run("r1")) }).await.unwrap();
         let other = client("http://127.0.0.1:9");
-        tracker.start_child_run(Some(&other), false, || async { Ok(run("r2")) }).await.unwrap();
+        tracker.start_child_run(Some(&other), Some(false), None, &REQUEST, || async { Ok(run("r2")) }).await.unwrap();
         let mut finished = run("r1");
         finished.status = Some("SUCCEEDED".to_owned());
         tracker.update(&finished).await.unwrap();
@@ -721,19 +969,26 @@ mod tests {
     async fn abort_with_parent_needs_tracking_and_the_default_client() {
         let tracker = tracker();
         let other = client("http://127.0.0.1:9");
-        let refused = tracker.start_child_run(Some(&other), true, || async { Ok(run("r1")) }).await.unwrap_err();
+        let refused = tracker
+            .start_child_run(Some(&other), Some(true), None, &REQUEST, || async { Ok(run("r1")) })
+            .await
+            .unwrap_err();
         assert!(refused.to_string().contains("cannot be combined with `token`"), "{refused}");
 
         let off = TrackingOptions { track_child_runs: false, ..TRACKING };
         let untracked = tracker_with(client("http://127.0.0.1:9"), off);
-        let refused = untracked.start_child_run(None, true, || async { Ok(run("r1")) }).await.unwrap_err();
+        let refused =
+            untracked.start_child_run(None, Some(true), None, &REQUEST, || async { Ok(run("r1")) }).await.unwrap_err();
         assert!(refused.to_string().contains("turned off with `track_child_runs: false`"), "{refused}");
-        untracked.start_child_run(None, false, || async { Ok(run("r1")) }).await.unwrap();
+        untracked.start_child_run(None, Some(false), None, &REQUEST, || async { Ok(run("r1")) }).await.unwrap();
         assert!(untracked.run_clients().await.is_err());
 
         let unconfigured =
             ChildRunTracker::new(Services::new(Arc::new(crawlee::core::MemoryStorageBackend::new())), other);
-        let refused = unconfigured.start_child_run(None, true, || async { Ok(run("r1")) }).await.unwrap_err();
+        let refused = unconfigured
+            .start_child_run(None, Some(true), None, &REQUEST, || async { Ok(run("r1")) })
+            .await
+            .unwrap_err();
         assert!(refused.to_string().contains("starts in `Actor::init()`"), "{refused}");
         assert!(unconfigured.run_clients().await.unwrap().is_empty());
     }
@@ -757,23 +1012,23 @@ mod tests {
             starts.fetch_add(1, Ordering::SeqCst);
             Ok(run("r1"))
         };
-        let refused = tracker.start_child_run(None, true, start).await.unwrap_err();
+        let refused = tracker.start_child_run(None, Some(true), None, &REQUEST, start).await.unwrap_err();
         assert!(refused.to_string().contains("because this run is being aborted or is exiting"), "{refused}");
         assert_eq!(starts.load(Ordering::SeqCst), 0);
-        assert_eq!(tracker.start_child_run(None, false, start).await.unwrap().id, "r1");
+        assert_eq!(tracker.start_child_run(None, Some(false), None, &REQUEST, start).await.unwrap().id, "r1");
         assert_eq!(starts.load(Ordering::SeqCst), 1);
 
         tracker.reset_abort().await;
-        tracker.start_child_run(None, true, start).await.unwrap();
+        tracker.start_child_run(None, Some(true), None, &REQUEST, start).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_start_at_the_concurrency_limit_waits_for_a_slot() {
         let limited = TrackingOptions { max_concurrent_child_runs: Some(1), ..TRACKING };
         let tracker = tracker_with(client("http://127.0.0.1:9"), limited);
-        tracker.start_child_run(None, false, || async { Ok(run("r1")) }).await.unwrap();
+        tracker.start_child_run(None, Some(false), None, &REQUEST, || async { Ok(run("r1")) }).await.unwrap();
 
-        let second = tracker.start_child_run(None, false, || async { Ok(run("r2")) });
+        let second = tracker.start_child_run(None, Some(false), None, &REQUEST, || async { Ok(run("r2")) });
         let finish_first = async {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let mut finished = run("r1");
@@ -788,14 +1043,15 @@ mod tests {
 
         // Once the run is aborting, a start at the limit fails instead of waiting.
         tracker.abort_runs_with_parent().await;
-        let refused = tracker.start_child_run(None, false, || async { Ok(run("r3")) }).await.unwrap_err();
+        let refused =
+            tracker.start_child_run(None, Some(false), None, &REQUEST, || async { Ok(run("r3")) }).await.unwrap_err();
         assert!(refused.to_string().contains("because this run is being aborted or is exiting"), "{refused}");
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_metamorph_waits_for_the_starts_in_flight() {
         let tracker = tracker();
-        let start = tracker.start_child_run(None, false, || async {
+        let start = tracker.start_child_run(None, Some(false), None, &REQUEST, || async {
             tokio::time::sleep(Duration::from_secs(2)).await;
             Ok(run("r1"))
         });
@@ -813,7 +1069,7 @@ mod tests {
     #[tokio::test]
     async fn aborting_the_child_runs_with_the_parent_gives_up_after_its_timeout() {
         let tracker = tracker_with(client_of_a_silent_api().await, TRACKING);
-        tracker.start_child_run(None, true, || async { Ok(run("r1")) }).await.unwrap();
+        tracker.start_child_run(None, Some(true), None, &REQUEST, || async { Ok(run("r1")) }).await.unwrap();
 
         let started = std::time::Instant::now();
         tracker.abort_runs_with_parent().await;
@@ -837,7 +1093,7 @@ mod tests {
                     tokio::time::sleep(ABORT_WITH_PARENT_TIMEOUT + Duration::from_secs(1)).await;
                     Ok(run("r1"))
                 };
-                tracker.start_child_run(None, true, slow).await
+                tracker.start_child_run(None, Some(true), None, &REQUEST, slow).await
             }
         });
         let _ = tracker.starts_in_flight.subscribe().wait_for(|starts| !starts.is_empty()).await;
@@ -907,5 +1163,137 @@ mod tests {
         let (result, ()) = tokio::join!(waiting, close);
         assert!(result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The checksum is the one JS computes for the same request (keys sorted by UTF-16 code units,
+    /// numbers as JS writes them, `null` webhook fields left out).
+    #[test]
+    fn the_checksum_of_a_run_name_is_the_one_of_js() {
+        let input = serde_json::json!({
+            "b": 1.0, "a": [1, "x\n\"", null, 1e21, 0.5], "é": true, "Z": {}, "\u{1F600}": 1, "\u{FF61}": 2
+        });
+        let webhooks = [serde_json::json!({
+            "eventTypes": ["ACTOR.RUN.SUCCEEDED"], "requestUrl": "https://e.com", "description": null
+        })];
+        let request = ChildRunRequest {
+            input: Some(input),
+            build: Some("1.2"),
+            webhooks: Some(&webhooks),
+            content_type: Some("application/json; charset=utf-8"),
+            ..REQUEST
+        };
+        assert_eq!(checksum_request(&request, "n"), "84e58c277a8f1559771410f8f011c3d74485d3b8945b97bc0cb9cf0d3d2450db");
+        let task = ChildRunRequest { kind: "task", input: Some(Value::Null), webhooks: Some(&[]), ..REQUEST };
+        assert_eq!(checksum_request(&task, "n"), "3c34f2fcbb528d242ca21c586f70d94591b4e0cb05a16e95378cd3eec33d8ade");
+        let not_json = ChildRunRequest {
+            kind: "task",
+            input: Some(serde_json::json!("<a/>")),
+            content_type: Some("text/xml"),
+            ..REQUEST
+        };
+        assert_eq!(
+            checksum_request(&not_json, "n"),
+            checksum_request(&task, "n"),
+            "an input that is not JSON is not checked"
+        );
+    }
+
+    /// An API that knows the runs in `runs` (by id, with their status) and answers 404 for others.
+    async fn client_of_runs(runs: Arc<Mutex<HashMap<String, String>>>) -> ApifyClient {
+        use axum::extract::Path;
+        use axum::http::StatusCode;
+        let app = axum::Router::new().route(
+            "/v2/actor-runs/{id}",
+            axum::routing::get(move |Path(id): Path<String>| {
+                let runs = runs.clone();
+                async move {
+                    match runs.lock().get(&id) {
+                        Some(status) => (
+                            StatusCode::OK,
+                            axum::Json(serde_json::json!({ "data": { "id": id, "actId": "a", "status": status } })),
+                        ),
+                        None => (
+                            StatusCode::NOT_FOUND,
+                            axum::Json(serde_json::json!({ "error": { "type": "record-not-found", "message": "no" } })),
+                        ),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        ApifyClient::builder().base_url(url).token("t").max_retries(0).build()
+    }
+
+    #[tokio::test]
+    async fn a_run_name_returns_the_recorded_run() {
+        let runs = Arc::new(Mutex::new(HashMap::from([("r1".to_owned(), "SUCCEEDED".to_owned())])));
+        let tracker = tracker_with(client_of_runs(runs.clone()).await, TRACKING);
+        let started = AtomicUsize::new(0);
+        let start = |id: &'static str| {
+            let started = &started;
+            move || async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                Ok(run(id))
+            }
+        };
+
+        let first = tracker.start_child_run(None, None, Some("step-1"), &REQUEST, start("r1")).await.unwrap();
+        assert_eq!(first.id, "r1");
+        // Recorded in any status, so a finished run is returned and nothing is started.
+        let again = tracker.start_child_run(None, Some(true), Some("step-1"), &REQUEST, start("r2")).await.unwrap();
+        assert_eq!((again.id.as_str(), again.status.as_deref()), ("r1", Some("SUCCEEDED")));
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        let record = &stored(&tracker).await["runs"]["name:step-1"];
+        assert_eq!(record["runId"], "r1");
+        assert_eq!(record["status"], "SUCCEEDED");
+        assert_eq!(record["abortWithParent"], true, "the option replaces the recorded value");
+        assert_eq!(record["checksum"].as_str().unwrap().len(), 64);
+        tracker.start_child_run(None, None, Some("step-1"), &REQUEST, start("r2")).await.unwrap();
+        assert_eq!(stored(&tracker).await["runs"]["name:step-1"]["abortWithParent"], true, "left out, it is kept");
+
+        let clients = tracker.run_clients().await.unwrap();
+        assert_eq!(clients[0].run_name.as_deref(), Some("step-1"));
+
+        let other = ChildRunRequest { id: "user/b", ..REQUEST };
+        let error = tracker.start_child_run(None, None, Some("step-1"), &other, start("r2")).await.unwrap_err();
+        assert!(error.to_string().contains("was already used for a different Actor"), "{error}");
+        let error = tracker.start_child_run(None, None, Some("step 1"), &REQUEST, start("r2")).await.unwrap_err();
+        assert!(error.to_string().contains("1 to 63 letters"), "{error}");
+
+        // `update` finds the record by run id, whatever its key.
+        let mut finished = run("r1");
+        finished.status = Some("ABORTED".to_owned());
+        tracker.update(&finished).await.unwrap();
+        assert_eq!(stored(&tracker).await["runs"]["name:step-1"]["status"], "ABORTED");
+    }
+
+    #[tokio::test]
+    async fn a_recorded_run_that_is_not_found_is_replaced() {
+        let runs = Arc::new(Mutex::new(HashMap::new()));
+        let tracker = tracker_with(client_of_runs(runs.clone()).await, TRACKING);
+        let store = tracker.services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+        let checksum = checksum_request(&REQUEST, "n");
+        let earlier = serde_json::json!({
+            "runs": { "name:n": { "runId": "gone", "status": "RUNNING", "abortWithParent": true, "checksum": checksum } }
+        });
+        store.set_value(CHILD_RUNS_KVS_KEY, &earlier).await.unwrap();
+
+        let started = Instant::now();
+        let run = tracker.start_child_run(None, None, Some("n"), &REQUEST, || async { Ok(run("new")) }).await.unwrap();
+        assert_eq!(run.id, "new");
+        assert!(started.elapsed() >= NOT_FOUND_RETRY_INTERVAL * NOT_FOUND_RETRIES as u32, "fetched again first");
+        let record = &stored(&tracker).await["runs"]["name:n"];
+        assert_eq!((record["runId"].as_str(), record["abortWithParent"].as_bool()), (Some("new"), Some(false)));
+    }
+
+    #[tokio::test]
+    async fn a_run_name_needs_tracking() {
+        let untracked =
+            tracker_with(client("http://127.0.0.1:9"), TrackingOptions { track_child_runs: false, ..TRACKING });
+        let error =
+            untracked.start_child_run(None, None, Some("n"), &REQUEST, || async { Ok(run("r1")) }).await.unwrap_err();
+        assert!(error.to_string().contains("turned off with `track_child_runs: false`"), "{error}");
     }
 }

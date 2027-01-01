@@ -128,7 +128,7 @@ pub enum ChargingError {
 #[derive(Clone, Debug)]
 struct EventPrice {
     price: f64,
-    title: String,
+    title: Option<String>,
 }
 
 /// A charge made with an idempotency key.
@@ -313,7 +313,7 @@ impl ChargingManager {
                 let events = pricing_info.pointer("/pricingPerEvent/actorChargeEvents").and_then(Value::as_object);
                 for (name, pricing) in events.into_iter().flatten() {
                     let price = pricing.get("eventPriceUsd").and_then(Value::as_f64).unwrap_or(0.0);
-                    let title = pricing.get("eventTitle").and_then(Value::as_str).unwrap_or_default().to_owned();
+                    let title = pricing.get("eventTitle").and_then(Value::as_str).map(str::to_owned);
                     state.prices.insert(name.clone(), EventPrice { price, title });
                 }
                 state.max_total_charge_usd = max_total_charge_usd;
@@ -765,9 +765,10 @@ impl ChargingManager {
             let state = self.state.lock();
             match state.prices.get(event_name) {
                 Some(pricing) => (pricing.title.clone(), pricing.price),
-                None => {
-                    (format!("Unknown event '{event_name}'"), if self.configuration.is_at_home { 0.0 } else { 1.0 })
-                }
+                None => (
+                    Some(format!("Unknown event '{event_name}'")),
+                    if self.configuration.is_at_home { 0.0 } else { 1.0 },
+                ),
             }
         };
         let mut entry = serde_json::json!({
@@ -776,6 +777,10 @@ impl ChargingManager {
             "eventPriceUsd": price,
             "chargedCount": count,
         });
+        // Left out when the pricing has none.
+        if let (None, Some(entry)) = (&title, entry.as_object_mut()) {
+            entry.shift_remove("eventTitle");
+        }
         if let Some(key) = idempotency_key {
             entry["idempotencyKey"] = Value::String(key);
         }

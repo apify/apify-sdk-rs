@@ -9,6 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apify::Actor;
+use crawlee::StorageIdentifier;
+use crawlee::core::StorageResult;
+use crawlee::core::storage::backend::{DatasetBackend, KeyValueStoreBackend, RequestQueueBackend, StorageBackend};
 use serde_json::{Value, json};
 
 use common::{DEFAULT_DATASET, DEFAULT_QUEUE, DEFAULT_STORE, FakeApi, RunUpdateFault, TOKEN};
@@ -1243,6 +1246,240 @@ async fn a_slow_or_refused_status_message_is_logged_and_skipped() {
     assert!(messages.ends_with(&[json!("Fine"), json!("Done")]), "{messages:?}");
 }
 
+/// An input that is `null` is no input, in the store and in a file.
+#[tokio::test]
+async fn a_null_input_is_a_missing_input() {
+    let api = FakeApi::start().await;
+    api.put_record(DEFAULT_STORE, "INPUT", b"null", "application/json; charset=utf-8");
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("echo", &platform_env(&api, None), dir.path()).await;
+    assert_exit(&output, 91);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Input does not exist."), "{stdout}");
+
+    std::fs::write(dir.path().join("INPUT.json"), "null").unwrap();
+    let output = run_child("echo", &[], dir.path()).await;
+    assert_exit(&output, 91);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Input does not exist."), "{stdout}");
+
+    // Nor does it count as a second input next to a file.
+    std::fs::write(dir.path().join("INPUT.json"), r#"{"cwd":1}"#).unwrap();
+    std::fs::create_dir_all(dir.path().join("storage/key_value_stores/default")).unwrap();
+    std::fs::write(dir.path().join("storage/key_value_stores/default/INPUT.json"), "null").unwrap();
+    let output = run_child("echo-stdout", &[], dir.path()).await;
+    assert_exit(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(r#"ECHO {"cwd":1}"#), "{stdout}");
+}
+
+/// An update that is not through in a second is not waited for, but goes on being retried, until
+/// a later message is set.
+#[tokio::test]
+async fn a_status_message_is_retried_after_its_timeout_until_a_later_one() {
+    let api = FakeApi::start().await;
+    let failure = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+    api.fail_next("PUT /v2/actor-runs/run-1", 2, failure);
+    let dir = tempfile::tempdir().unwrap();
+    assert_exit(&run_child("status-retried", &platform_env(&api, None), dir.path()).await, 0);
+    assert_eq!(api.run_updates(), [json!({ "statusMessage": "Retried" })]);
+
+    api.fail_next("PUT /v2/actor-runs/run-1", 2, failure);
+    assert_exit(&run_child("status-replaced", &platform_env(&api, None), dir.path()).await, 0);
+    assert_eq!(api.run_updates()[1..], [json!({ "statusMessage": "New" })]);
+}
+
+/// Inputs are sent with the content type they have: none for no input, which `null` is too.
+#[tokio::test]
+async fn inputs_are_sent_with_their_content_type() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    assert_exit(&run_child("inputs", &platform_env(&api, None), dir.path()).await, 0);
+    let input = |content_type: Option<&str>, body: &str| (content_type.map(str::to_owned), body.as_bytes().to_vec());
+    assert_eq!(
+        api.inputs(),
+        [
+            input(None, ""),
+            input(None, ""),
+            input(Some("application/json"), r#"{"a":1}"#),
+            input(None, "text"),
+            input(Some("text/plain"), "text"),
+            input(None, ""),
+            input(Some("application/json"), r#"{"m":1}"#),
+            input(None, "PK"),
+            input(Some("application/zip"), "PK"),
+        ]
+    );
+}
+
+/// The API takes whole seconds: a part of one is rounded up, since 0 means no timeout.
+#[tokio::test]
+async fn run_timeouts_are_rounded_up_to_seconds() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    assert_exit(&run_child("run-timeouts", &platform_env(&api, None), dir.path()).await, 0);
+    let timeouts: Vec<String> = api.platform_calls().iter().map(|(_, query, _)| query["timeout"].clone()).collect();
+    assert_eq!(timeouts, ["1", "2", "2", "0"]);
+}
+
+/// A failing call is retried silently until half of its retries are used, and a start waiting for
+/// resources logs each wait.
+#[tokio::test]
+async fn retries_and_waits_for_resources_are_logged() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = r#"{"storageClientOptions": {"minDelayBetweenRetriesMillis": 1}}"#;
+    std::fs::write(dir.path().join("crawlee.json"), file).unwrap();
+    let failure = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+    api.fail_next("POST /v2/actors/user~a/runs", 5, failure);
+    api.fail_next("GET /v2/key-value-stores/default-store/records/FAILING", 2, failure);
+    api.refuse_starts_over_memory(1);
+    let output = run_child("resources", &platform_env(&api, None), dir.path()).await;
+    assert_exit(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let cause = "Cause:Apify API error (status 500, type injected-failure): injected-failure";
+    for line in [
+        format!("API request failed 4 times. Max attempts: 9.\n{cause}"),
+        format!("API request failed 2 times. Max attempts: 4.\n{cause}"),
+    ] {
+        assert_eq!(stdout.matches(&line).count(), 1, "{line}: {stdout}");
+    }
+    assert!(stdout.contains("Not enough resources to start the run, retrying in 0."), "{stdout}");
+    assert_eq!(stdout.matches("Not enough resources").count(), 1, "{stdout}");
+    assert!(stdout.contains("STARTED child-1"), "{stdout}");
+}
+
+/// A record of child runs that is `null` holds no runs.
+#[tokio::test]
+async fn a_null_record_of_child_runs_holds_no_runs() {
+    let api = FakeApi::start().await;
+    api.put_record(DEFAULT_STORE, "APIFY_ACTOR_CHILD_RUNS", b"null", "application/json; charset=utf-8");
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("child-runs", &platform_env(&api, None), dir.path()).await;
+    assert_exit(&output, 0);
+}
+
+/// The timeout of an exit bounds the wait for the listeners of the final `PersistState` too.
+#[tokio::test]
+async fn a_persist_state_listener_that_never_ends_holds_the_exit_up_to_its_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = Instant::now();
+    assert_exit(&run_child("exit-stuck-persist-state", &[], dir.path()).await, 7);
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+
+    let started = Instant::now();
+    let output = run_child("exit-stuck-persist-state-returning", &[], dir.path()).await;
+    assert_exit(&output, 0);
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("EXIT LISTENER CALLED"));
+}
+
+#[tokio::test]
+async fn an_exit_waiting_for_the_storage_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("exit-slow-storage", &[], dir.path()).await;
+    assert_exit(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Waiting for the storage to write its state to file system."), "{stdout}");
+}
+
+/// An empty id, name or alias is that of the default storage.
+#[tokio::test]
+async fn empty_identifiers_open_the_default_storages() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let storages = api.storage_count();
+    assert_exit(&run_child("empty-identifiers", &platform_env(&api, None), dir.path()).await, 0);
+    let items: Vec<Value> = (0..3).map(|n| json!({ "n": n })).collect();
+    assert_eq!(api.dataset_items(DEFAULT_DATASET), items);
+    assert_eq!(api.storage_count(), storages, "nothing is created");
+}
+
+/// The local charging log has the titles the pricing has.
+#[tokio::test]
+async fn the_local_charging_log_leaves_a_missing_title_out() {
+    let pricing = json!({ "pricingModel": "PAY_PER_EVENT", "pricingPerEvent": { "actorChargeEvents": {
+        "untitled": { "eventPriceUsd": 0.1 }, "titled": { "eventTitle": "Titled", "eventPriceUsd": 0.1 },
+    }}});
+    let vars = [
+        ("ACTOR_TEST_PAY_PER_EVENT", "1".to_owned()),
+        ("APIFY_ACTOR_PRICING_INFO", pricing.to_string()),
+        ("APIFY_CHARGED_ACTOR_EVENT_COUNTS", "{}".to_owned()),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    assert_exit(&run_child("charging-log-titles", &vars, dir.path()).await, 0);
+    let logged = |index: u32| -> Value {
+        let path = dir.path().join(format!("storage/datasets/charging-log/00000000{index}.json"));
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    assert_eq!((logged(1).get("eventTitle"), &logged(1)["eventName"]), (None, &json!("untitled")));
+    assert_eq!(logged(2)["eventTitle"], "Titled");
+}
+
+/// A close of the platform events websocket is logged with its code and reason, and a connection
+/// dropped without one only as lost.
+#[tokio::test]
+async fn websocket_closes_are_logged_with_their_reason() {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        socket.close(Some(CloseFrame { code: CloseCode::Away, reason: "why".into() })).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        drop(tokio_tungstenite::accept_async(stream).await.unwrap());
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(_)) = socket.next().await {}
+        }
+    });
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("migrate", &platform_env(&api, Some(url)), dir.path()).await;
+    assert_exit(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in [
+        r#"websocket was closed (code=1001, reason="why"), reconnecting..."#,
+        r#"websocket was lost (code=1006, reason=""), reconnecting..."#,
+    ] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+    assert!(!stdout.contains("websocket error"), "{stdout}");
+}
+
+/// A memory storage whose teardown takes 1.5 s.
+struct SlowTeardown(crawlee::core::MemoryStorageBackend);
+
+#[async_trait::async_trait]
+impl StorageBackend for SlowTeardown {
+    async fn create_dataset_backend(&self, id: &StorageIdentifier) -> StorageResult<Arc<dyn DatasetBackend>> {
+        self.0.create_dataset_backend(id).await
+    }
+
+    async fn create_key_value_store_backend(
+        &self,
+        id: &StorageIdentifier,
+    ) -> StorageResult<Arc<dyn KeyValueStoreBackend>> {
+        self.0.create_key_value_store_backend(id).await
+    }
+
+    async fn create_request_queue_backend(
+        &self,
+        id: &StorageIdentifier,
+    ) -> StorageResult<Arc<dyn RequestQueueBackend>> {
+        self.0.create_request_queue_backend(id).await
+    }
+
+    async fn teardown(&self) -> StorageResult<()> {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        Ok(())
+    }
+}
+
 #[test]
 fn child() {
     let Ok(scenario) = std::env::var(SCENARIO) else { return };
@@ -2158,6 +2395,98 @@ fn run_scenario(scenario: String) {
                 assert!(Actor::set_status_message("Refused", options()).await.is_none());
                 assert!(Actor::set_status_message("Fine", options()).await.is_some());
                 Actor::exit(apify::ExitOptions::message("Done")).await;
+            }
+            "status-retried" => {
+                Actor::init(apify::InitOptions::default()).await.unwrap();
+                let options = apify::StatusMessageOptions::default;
+                assert!(Actor::set_status_message("Retried", options()).await.is_none());
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                Actor::exit(apify::ExitOptions::default()).await;
+            }
+            "status-replaced" => {
+                Actor::init(apify::InitOptions::default()).await.unwrap();
+                let options = apify::StatusMessageOptions::default;
+                assert!(Actor::set_status_message("Old", options()).await.is_none());
+                Actor::set_status_message("New", options()).await;
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                Actor::exit(apify::ExitOptions::default()).await;
+            }
+            "inputs" => {
+                Actor::init(apify::InitOptions::default()).await.unwrap();
+                Actor::start("user/a", None::<&Value>, Default::default()).await.unwrap();
+                Actor::start("user/a", Some(&Value::Null), Default::default()).await.unwrap();
+                Actor::start("user/a", Some(&json!({ "a": 1 })), Default::default()).await.unwrap();
+                Actor::start_raw("user/a", b"text", Default::default()).await.unwrap();
+                let text = apify::CallOptions { content_type: Some("text/plain".to_owned()), ..Default::default() };
+                Actor::call_raw("user/a", b"text", text).await.unwrap();
+                let options = |content_type: Option<&str>| apify::MetamorphOptions {
+                    content_type: content_type.map(str::to_owned),
+                    after_sleep: Some(Duration::ZERO),
+                    ..apify::MetamorphOptions::default()
+                };
+                Actor::metamorph("user/b", None::<&Value>, options(None)).await.unwrap();
+                Actor::metamorph("user/b", Some(&json!({ "m": 1 })), options(None)).await.unwrap();
+                Actor::metamorph_raw("user/b", b"PK", options(None)).await.unwrap();
+                Actor::metamorph_raw("user/b", b"PK", options(Some("application/zip"))).await.unwrap();
+                Actor::exit(apify::ExitOptions::default()).await;
+            }
+            "run-timeouts" => {
+                Actor::init(apify::InitOptions::default()).await.unwrap();
+                for millis in [500, 1500, 2000, 0] {
+                    let options = apify::StartOptions {
+                        timeout: Some(apify::RunTimeout::Duration(Duration::from_millis(millis))),
+                        ..apify::StartOptions::default()
+                    };
+                    Actor::start("user/a", None::<&Value>, options).await.unwrap();
+                }
+                Actor::exit(apify::ExitOptions::default()).await;
+            }
+            "resources" => {
+                Actor::init(apify::InitOptions::default()).await.unwrap();
+                let options = apify::StartOptions {
+                    wait_for_resources: Some(apify_client::WaitForResources::ForSecs(0.3)),
+                    ..apify::StartOptions::default()
+                };
+                let run = Actor::start("user/a", None::<&Value>, options).await.unwrap();
+                println!("STARTED {}", run.id);
+                assert_eq!(Actor::get_value::<Value>("FAILING").await.unwrap(), None);
+                Actor::exit(apify::ExitOptions::default()).await;
+            }
+            "exit-stuck-persist-state" | "exit-stuck-persist-state-returning" => {
+                Actor::init(apify::InitOptions::default()).await.unwrap();
+                Actor::on(crawlee::core::EventKind::PersistState, |_| tokio::time::sleep(Duration::from_secs(20)));
+                Actor::on(crawlee::core::EventKind::Exit, |_| async { println!("EXIT LISTENER CALLED") });
+                let options = apify::ExitOptions {
+                    exit_code: Some(7),
+                    timeout: Duration::from_secs(1),
+                    exit: scenario == "exit-stuck-persist-state",
+                    ..apify::ExitOptions::default()
+                };
+                Actor::exit(options).await;
+                std::process::exit(0);
+            }
+            "exit-slow-storage" => {
+                let storage = Arc::new(SlowTeardown(crawlee::core::MemoryStorageBackend::new()));
+                Actor::init(apify::InitOptions { storage: Some(storage), ..apify::InitOptions::default() }).await.unwrap();
+                Actor::exit(apify::ExitOptions::default()).await;
+            }
+            "empty-identifiers" => {
+                Actor::init(apify::InitOptions::default()).await.unwrap();
+                let identifiers = [StorageIdentifier::id(""), StorageIdentifier::name(""), StorageIdentifier::alias("")];
+                for (n, identifier) in identifiers.iter().enumerate() {
+                    let dataset = Actor::open_dataset(identifier, Default::default()).await.unwrap();
+                    dataset.push_data(&json!({ "n": n })).await.unwrap();
+                    Actor::open_key_value_store(identifier, Default::default()).await.unwrap();
+                    Actor::open_request_queue(identifier, Default::default()).await.unwrap();
+                }
+                Actor::exit(apify::ExitOptions::default()).await;
+            }
+            "charging-log-titles" => {
+                Actor::init(apify::InitOptions::default()).await.unwrap();
+                for event in ["untitled", "titled"] {
+                    Actor::charge(apify::charging::ChargeOptions::new(event, 1)).await.unwrap();
+                }
+                Actor::exit(apify::ExitOptions::default()).await;
             }
             "before-init" => {
                 Actor::services();

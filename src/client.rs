@@ -9,10 +9,13 @@ use std::time::Instant;
 use crate::lru::LazyLru;
 use apify_client::http_client::{HttpBackend, HttpMethod, HttpRequest, HttpResponse};
 use apify_client::timeouts::NO_TIMEOUT;
-use apify_client::{ApifyClient, ApifyClientBuilder, ApifyClientError, ApifyClientResult, ZstdHttpCompressor};
+use apify_client::{
+    ApiError, ApifyClient, ApifyClientBuilder, ApifyClientError, ApifyClientResult, ZstdHttpCompressor,
+};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::configuration::Configuration;
 
@@ -21,6 +24,8 @@ use crate::configuration::Configuration;
 const RATE_LIMIT_ERROR_ATTEMPT: usize = 3;
 /// How many calls being retried are tracked at once.
 const MAX_TRACKED_CALLS: usize = 10_000;
+/// How often the API client retries a call by default.
+const DEFAULT_MAX_RETRIES: u32 = 8;
 
 /// Rate-limited API calls by attempt, as `Statistics.rateLimitErrors` of the JS client: a `429`
 /// on the n-th attempt of a call counts at index n - 1, and so does a batch add whose n-th try
@@ -106,7 +111,8 @@ struct UniqueKey {
     unique_key: Option<String>,
 }
 
-/// An [`HttpBackend`] on reqwest that counts rate-limited calls (see [`RateLimitCounter`]).
+/// An [`HttpBackend`] on reqwest that counts rate-limited calls (see [`RateLimitCounter`]), and logs
+/// a warning about a call that used half of its retries.
 #[derive(Clone, Debug)]
 pub struct ReqwestBackend {
     client: reqwest::Client,
@@ -115,6 +121,7 @@ pub struct ReqwestBackend {
     no_redirect_client: reqwest::Client,
     rate_limits: RateLimitCounter,
     attempts: Arc<Attempts>,
+    max_retries: u32,
 }
 
 impl ReqwestBackend {
@@ -136,7 +143,30 @@ impl ReqwestBackend {
                     .expect("a reqwest client with the default settings builds")
             })
             .clone();
-        ReqwestBackend { client, no_redirect_client, rate_limits, attempts: Arc::default() }
+        ReqwestBackend {
+            client,
+            no_redirect_client,
+            rate_limits,
+            attempts: Arc::default(),
+            max_retries: DEFAULT_MAX_RETRIES,
+        }
+    }
+
+    /// The `max_retries` of the client, which it does not tell its backend: 8 by default, as there.
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    /// Takes note of a failed attempt that the client retries, if it has retries left. Logs a
+    /// warning once half of them are used (`#onRequestRetry` in JS).
+    fn on_failure(&self, call: u64, attempt: usize, cause: &ApifyClientError) {
+        let max_attempts = self.max_retries as usize + 1;
+        if attempt >= max_attempts {
+            self.attempts.retried.lock().pop(&call);
+        } else if attempt == max_attempts / 2 {
+            tracing::warn!("API request failed {attempt} times. Max attempts: {max_attempts}.\nCause:{cause}");
+        }
     }
 
     /// The client retries a batch add with the requests left unprocessed, and counts each try
@@ -174,6 +204,21 @@ fn transport_error(err: reqwest::Error) -> ApifyClientError {
     ApifyClientError::Http(message)
 }
 
+/// The error of a response of the API, as the client makes it.
+fn api_error(status: u16, body: &[u8], attempt: usize) -> ApifyClientError {
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    let field = |name: &str| Some(body.get("error")?.get(name)?.as_str()?.to_owned());
+    ApifyClientError::Api(Box::new(ApiError {
+        status_code: status,
+        error_type: field("type"),
+        message: field("message").unwrap_or_else(|| "no error message".to_owned()),
+        attempt: attempt as u32,
+        http_method: None,
+        path: None,
+        data: None,
+    }))
+}
+
 #[async_trait]
 impl HttpBackend for ReqwestBackend {
     async fn send(&self, request: HttpRequest) -> ApifyClientResult<HttpResponse> {
@@ -205,6 +250,10 @@ impl HttpBackend for ReqwestBackend {
             builder = builder.timeout(request.timeout);
         }
         for (name, value) in &request.headers {
+            // An empty content type stands for none.
+            if value.is_empty() && name.eq_ignore_ascii_case("content-type") {
+                continue;
+            }
             builder = builder.header(name, value);
         }
         if let Some(body) = request.body {
@@ -216,7 +265,9 @@ impl HttpBackend for ReqwestBackend {
             Ok(response) => response,
             Err(err) => {
                 log_call(&request.method, &request.url, None, started, attempt);
-                return Err(transport_error(err));
+                let err = transport_error(err);
+                self.on_failure(call, attempt, &err);
+                return Err(err);
             }
         };
         let status = response.status().as_u16();
@@ -224,7 +275,8 @@ impl HttpBackend for ReqwestBackend {
             self.rate_limits.add(attempt);
         }
         // The statuses the client retries.
-        if status != 429 && status < 500 {
+        let is_retried = status == 429 || status >= 500;
+        if !is_retried {
             self.attempts.retried.lock().pop(&call);
         }
         let headers: HashMap<String, String> = response
@@ -234,6 +286,10 @@ impl HttpBackend for ReqwestBackend {
             .collect();
         let body = response.bytes().await.map_err(transport_error);
         log_call(&request.method, &request.url, Some(status), started, attempt);
+        if is_retried {
+            let body = body.as_ref().map_or(&[][..], |body| body);
+            self.on_failure(call, attempt, &api_error(status, body, attempt));
+        }
         let body = body?.to_vec();
         if is_batch_add && status < 300 {
             self.count_unprocessed(&body);
@@ -271,8 +327,8 @@ pub fn user_agent_suffix() -> String {
     format!("SDK/{}; Crawlee/{}", env!("CARGO_PKG_VERSION"), crawlee::VERSION)
 }
 
-/// A client for the API `configuration` points to, authenticated with `token` or else with
-/// [`Configuration::token`]. Its rate-limited responses are counted in `rate_limits`.
+/// A client for the API `configuration` points to, authenticated with `token` or else with the
+/// token of the configuration. Its rate-limited responses are counted in `rate_limits`.
 pub fn new_client(configuration: &Configuration, token: Option<&str>, rate_limits: RateLimitCounter) -> ApifyClient {
     build_client(configuration, token, rate_limits, None)
 }
@@ -284,34 +340,42 @@ pub(crate) fn build_client(
     rate_limits: RateLimitCounter,
     max_retries: Option<u32>,
 ) -> ApifyClient {
-    let mut builder = new_client_builder(configuration, rate_limits);
+    let mut builder = client_builder(configuration, rate_limits, max_retries);
     if let Some(token) = token {
         builder = builder.token(token);
-    }
-    if let Some(max_retries) = max_retries {
-        builder = builder.max_retries(max_retries);
     }
     builder.build()
 }
 
 /// The builder of [`new_client`], for other client options (`newClient(options)` in JS):
-/// authenticated with [`Configuration::token`], until another `token` is set.
+/// authenticated with the token of the configuration, until another `token` is set.
 pub fn new_client_builder(configuration: &Configuration, rate_limits: RateLimitCounter) -> ApifyClientBuilder {
+    client_builder(configuration, rate_limits, None)
+}
+
+fn client_builder(
+    configuration: &Configuration,
+    rate_limits: RateLimitCounter,
+    max_retries: Option<u32>,
+) -> ApifyClientBuilder {
     let started = Instant::now();
-    let backend = Arc::new(ReqwestBackend::new(rate_limits));
-    tracing::debug!("Created an API client for {} in {} ms", configuration.api_base_url, started.elapsed().as_millis());
-    let mut builder = ApifyClient::builder()
-        .base_url(configuration.api_base_url.as_str())
-        .public_base_url(configuration.api_public_base_url.as_str())
-        .user_agent_suffix(user_agent_suffix())
-        .http_backend(backend);
-    if let Some(token) = configuration.token.as_deref() {
-        builder = builder.token(token);
-    }
     // `storageClientOptions` go to every client of the SDK, as `newClient` spreads them in JS.
     let options = &configuration.storage_client_options;
-    if let Some(max_retries) = options.max_retries {
-        builder = builder.max_retries(max_retries);
+    let max_retries = max_retries.or(options.max_retries).unwrap_or(DEFAULT_MAX_RETRIES);
+    let backend = Arc::new(ReqwestBackend::new(rate_limits).with_max_retries(max_retries));
+    tracing::debug!(
+        "Created an API client for {} in {} ms",
+        configuration.client_base_url(),
+        started.elapsed().as_millis()
+    );
+    let mut builder = ApifyClient::builder()
+        .base_url(configuration.client_base_url())
+        .public_base_url(configuration.client_public_base_url())
+        .user_agent_suffix(options.user_agent_suffix.clone().unwrap_or_else(user_agent_suffix))
+        .max_retries(max_retries)
+        .http_backend(backend);
+    if let Some(token) = configuration.client_token() {
+        builder = builder.token(token);
     }
     if let Some(delay) = options.min_delay_between_retries {
         builder = builder.min_delay_between_retries(delay);
@@ -328,8 +392,14 @@ pub fn new_client_builder(configuration: &Configuration, rate_limits: RateLimitC
     if let Some(timeout) = options.timeout_max {
         builder = builder.timeout_max(timeout);
     }
+    if let Some(workflow_key) = &configuration.workflow_key {
+        builder = builder.default_header("X-Apify-Workflow-Key", workflow_key);
+    }
     for (name, value) in &options.headers {
         builder = builder.default_header(name, value);
+    }
+    if let Some(compression) = options.compression {
+        return builder.request_compression(compression);
     }
     match ZstdHttpCompressor::new(configuration.api_zstd_level) {
         Ok(compressor) => builder = builder.http_compressor(Arc::new(compressor)),
@@ -349,9 +419,10 @@ mod tests {
     use axum::extract::Path;
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::{get, post};
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
+    use crate::configuration::StorageClientOptions;
 
     #[tokio::test]
     async fn requests_are_authenticated_and_rate_limits_retried() {
@@ -388,6 +459,56 @@ mod tests {
         assert_eq!(dataset.item_count, Some(3));
         assert_eq!(hits.load(Ordering::SeqCst), 3, "both rate-limited attempts were retried");
         assert_eq!(rate_limits.get(), 0, "a call that got through on its third attempt is not counted");
+    }
+
+    /// The headers of a call of a client of `configuration`, made with `token`.
+    async fn sent_headers(configuration: Configuration, token: Option<&str>) -> HeaderMap {
+        let seen = Arc::new(parking_lot::Mutex::new(HeaderMap::new()));
+        let app = Router::new().fallback({
+            let seen = seen.clone();
+            move |headers: HeaderMap| {
+                *seen.lock() = headers;
+                async { StatusCode::NOT_FOUND }
+            }
+        });
+        let base = serve(app).await;
+        // The options of the file, if any, go before the variables.
+        let mut configuration = Configuration { api_base_url: base.clone(), ..configuration };
+        if let Some(base_url) = &mut configuration.storage_client_options.base_url {
+            (configuration.api_base_url, *base_url) = ("http://127.0.0.1:9".to_owned(), base);
+        }
+        let client = new_client(&configuration, token, RateLimitCounter::default());
+        client.dataset("abc").get().await.unwrap();
+        seen.lock().clone()
+    }
+
+    #[tokio::test]
+    async fn the_workflow_key_is_sent_with_every_request() {
+        let configuration = Configuration { workflow_key: Some("key".to_owned()), ..Configuration::default() };
+        assert_eq!(sent_headers(configuration.clone(), None).await["x-apify-workflow-key"], "key");
+        let headers = vec![("X-Apify-Workflow-Key".to_owned(), "other".to_owned())];
+        let storage_client_options = StorageClientOptions { headers, ..StorageClientOptions::default() };
+        let configuration = Configuration { storage_client_options, ..configuration };
+        assert_eq!(sent_headers(configuration, None).await["x-apify-workflow-key"], "other");
+        assert!(!sent_headers(Configuration::default(), None).await.contains_key("x-apify-workflow-key"));
+    }
+
+    #[tokio::test]
+    async fn storage_client_options_replace_the_configuration() {
+        let configuration = Configuration {
+            token: Some("run".to_owned()),
+            storage_client_options: StorageClientOptions {
+                token: Some("file".to_owned()),
+                base_url: Some(String::new()),
+                user_agent_suffix: Some("Mine/1".to_owned()),
+                ..StorageClientOptions::default()
+            },
+            ..Configuration::default()
+        };
+        let headers = sent_headers(configuration.clone(), None).await;
+        assert_eq!(headers["authorization"], "Bearer file");
+        assert!(headers["user-agent"].to_str().unwrap().ends_with("; Mine/1"), "{:?}", headers["user-agent"]);
+        assert_eq!(sent_headers(configuration, Some("given")).await["authorization"], "Bearer given");
     }
 
     #[test]

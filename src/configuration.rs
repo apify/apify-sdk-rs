@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use apify_client::RequestCompression;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 
@@ -126,6 +127,16 @@ pub struct Configuration {
 /// of the storages' client, which is 3.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StorageClientOptions {
+    /// `token`, which goes before [`Configuration::token`] for these clients.
+    pub token: Option<String>,
+    /// `baseUrl`, in place of [`Configuration::api_base_url`].
+    pub base_url: Option<String>,
+    /// `publicBaseUrl`, in place of [`Configuration::api_public_base_url`].
+    pub public_base_url: Option<String>,
+    /// `userAgentSuffix`, in place of the SDK's; the suffixes of a list joined with `; `.
+    pub user_agent_suffix: Option<String>,
+    /// `compression`, in place of zstd at [`Configuration::api_zstd_level`].
+    pub compression: Option<RequestCompression>,
     /// `maxRetries`.
     pub max_retries: Option<u32>,
     /// `minDelayBetweenRetriesMillis`.
@@ -143,44 +154,67 @@ pub struct StorageClientOptions {
 }
 
 impl StorageClientOptions {
-    /// The options of the JSON object of `crawlee.json`. Other keys are left out.
-    fn from_json(options: &Map<String, Value>) -> Result<Self, ConfigurationError> {
-        let invalid = |key: &str, expected| ConfigurationError {
-            name: format!("storageClientOptions.{key}"),
-            value: options.get(key).map(Value::to_string).unwrap_or_default(),
-            expected,
-        };
-        let number = |key: &str| -> Result<Option<f64>, ConfigurationError> {
-            match options.get(key) {
-                None | Some(Value::Null) => Ok(None),
-                Some(value) => match value.as_f64().filter(|number| *number >= 0.0) {
-                    Some(number) => Ok(Some(number)),
-                    None => Err(invalid(key, "a number, not negative")),
-                },
+    /// The options of the JSON object of `crawlee.json`, checked as the JS client checks them: an
+    /// unknown key is an error. `storageDir` is skipped, as in JS.
+    fn from_json(file: &Map<String, Value>) -> Result<Self, ConfigurationError> {
+        let mut options = StorageClientOptions::default();
+        for (key, value) in file {
+            let invalid = |expected| ConfigurationError {
+                name: format!("storageClientOptions.{key}"),
+                value: value.to_string(),
+                expected,
+            };
+            let string = || value.as_str().map(str::to_owned).ok_or_else(|| invalid("a string"));
+            let seconds = || {
+                let seconds = value.as_f64().filter(|seconds| *seconds > 0.0);
+                let seconds = seconds.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+                seconds.ok_or_else(|| invalid("a positive number"))
+            };
+            match key.as_str() {
+                "storageDir" => {}
+                "token" => options.token = Some(string()?),
+                "baseUrl" => options.base_url = Some(string()?),
+                "publicBaseUrl" => options.public_base_url = Some(string()?),
+                "userAgentSuffix" => {
+                    let suffixes: Option<Vec<&str>> = match value {
+                        Value::Array(suffixes) => suffixes.iter().map(Value::as_str).collect(),
+                        suffix => suffix.as_str().map(|suffix| vec![suffix]),
+                    };
+                    let suffixes = suffixes.ok_or_else(|| invalid("a string or an array of strings"))?;
+                    options.user_agent_suffix = Some(suffixes.join("; "));
+                }
+                "compression" => {
+                    options.compression = Some(match value.as_str() {
+                        Some("brotli") => RequestCompression::Brotli,
+                        Some("gzip") => RequestCompression::Gzip,
+                        Some("zstd") => RequestCompression::Zstd,
+                        _ => return Err(invalid("one of brotli, gzip and zstd")),
+                    });
+                }
+                "maxRetries" => {
+                    let retries = value.as_f64().filter(|retries| *retries >= 0.0 && retries.fract() == 0.0);
+                    options.max_retries = Some(retries.ok_or_else(|| invalid("an integer, not negative"))? as u32);
+                }
+                "minDelayBetweenRetriesMillis" => {
+                    let delay = value.as_f64().and_then(|millis| Duration::try_from_secs_f64(millis / 1000.0).ok());
+                    options.min_delay_between_retries = Some(delay.ok_or_else(|| invalid("a number, not negative"))?);
+                }
+                "timeoutShortSecs" => options.timeout_short = Some(seconds()?),
+                "timeoutMediumSecs" => options.timeout_medium = Some(seconds()?),
+                "timeoutLongSecs" => options.timeout_long = Some(seconds()?),
+                "timeoutMaxSecs" => options.timeout_max = Some(seconds()?),
+                "headers" => {
+                    let headers = value.as_object().and_then(|headers| {
+                        let header =
+                            |(name, value): (&String, &Value)| Some((name.clone(), value.as_str()?.to_owned()));
+                        headers.iter().map(header).collect()
+                    });
+                    options.headers = headers.ok_or_else(|| invalid("an object of strings"))?;
+                }
+                _ => return Err(invalid("an option of the API client")),
             }
-        };
-        let seconds = |key: &str| Ok::<_, ConfigurationError>(number(key)?.map(Duration::from_secs_f64));
-        let headers = match options.get("headers") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Object(headers)) => headers
-                .iter()
-                .map(|(name, value)| match value {
-                    Value::String(value) => Ok((name.clone(), value.clone())),
-                    _ => Err(invalid("headers", "an object of strings")),
-                })
-                .collect::<Result<_, _>>()?,
-            Some(_) => return Err(invalid("headers", "an object of strings")),
-        };
-        Ok(StorageClientOptions {
-            max_retries: number("maxRetries")?.map(|number| number as u32),
-            min_delay_between_retries: number("minDelayBetweenRetriesMillis")?
-                .map(|millis| Duration::from_secs_f64(millis / 1000.0)),
-            timeout_short: seconds("timeoutShortSecs")?,
-            timeout_medium: seconds("timeoutMediumSecs")?,
-            timeout_long: seconds("timeoutLongSecs")?,
-            timeout_max: seconds("timeoutMaxSecs")?,
-            headers,
-        })
+        }
+        Ok(options)
     }
 }
 
@@ -229,8 +263,16 @@ impl<E: Fn(&str) -> Option<String>> Sources<E> {
         }
     }
 
-    fn string(&self, names: &[&str], key: &str) -> Option<String> {
-        self.named(names, key).map(|(_, value)| value)
+    /// A string. One of the file that is not is an error, as the JS SDK throws.
+    fn string(&self, names: &[&str], key: &str) -> Result<Option<String>, ConfigurationError> {
+        match (self.var(names), self.file.get(key)) {
+            (Some(value), _) => Ok(Some(value)),
+            (None, None) => Ok(None),
+            (None, Some(Value::String(value))) => Ok(Some(value.clone())),
+            (None, Some(value)) => {
+                Err(ConfigurationError { name: key.to_owned(), value: value.to_string(), expected: "a string" })
+            }
+        }
     }
 
     /// The value with where it came from: the first variable set, else the file's key.
@@ -243,8 +285,8 @@ impl<E: Fn(&str) -> Option<String>> Sources<E> {
             .or_else(|| self.file_string(key).map(|value| (key.to_owned(), value)))
     }
 
-    fn string_or(&self, names: &[&str], key: &str, default: &str) -> String {
-        self.string(names, key).unwrap_or_else(|| default.to_owned())
+    fn string_or(&self, names: &[&str], key: &str, default: &str) -> Result<String, ConfigurationError> {
+        Ok(self.string(names, key)?.unwrap_or_else(|| default.to_owned()))
     }
 
     /// A date, as RFC 3339; one that does not parse is an error, as the JS SDK throws.
@@ -256,14 +298,20 @@ impl<E: Fn(&str) -> Option<String>> Sources<E> {
         }
     }
 
-    /// A comma-separated list, without empty items.
-    fn list(&self, names: &[&str], key: &str) -> Option<Vec<String>> {
-        let value = self.string(names, key)?;
-        Some(value.split(',').map(str::trim).filter(|item| !item.is_empty()).map(str::to_owned).collect())
+    /// A comma-separated list, without empty items, or an array of strings in the file.
+    fn list(&self, names: &[&str], key: &str) -> Result<Option<Vec<String>>, ConfigurationError> {
+        if let (None, Some(Value::Array(items))) = (self.var(names), self.file.get(key)) {
+            let items: Option<Vec<String>> = items.iter().map(|item| item.as_str().map(str::to_owned)).collect();
+            if items.is_some() {
+                return Ok(items);
+            }
+        }
+        let Some(value) = self.string(names, key)? else { return Ok(None) };
+        Ok(Some(value.split(',').map(str::trim).filter(|item| !item.is_empty()).map(str::to_owned).collect()))
     }
 
     fn bool_or(&self, names: &[&str], key: &str, default: bool) -> bool {
-        self.string(names, key).map_or(default, |value| parse_bool(&value))
+        self.named(names, key).map_or(default, |(_, value)| parse_bool(&value))
     }
 
     /// A number as JS's `Number(text)` reads it (`1.5`, `3e5`, `0x10`). One that does not parse
@@ -308,6 +356,21 @@ impl FromJsNumber for u16 {
 }
 
 impl Configuration {
+    /// The token of the SDK's API clients.
+    pub(crate) fn client_token(&self) -> Option<&str> {
+        self.storage_client_options.token.as_deref().or(self.token.as_deref())
+    }
+
+    /// The URL of the API for the SDK's clients.
+    pub(crate) fn client_base_url(&self) -> &str {
+        self.storage_client_options.base_url.as_deref().unwrap_or(&self.api_base_url)
+    }
+
+    /// The URL of the API for the public links that the SDK's clients make.
+    pub(crate) fn client_public_base_url(&self) -> &str {
+        self.storage_client_options.public_base_url.as_deref().unwrap_or(&self.api_public_base_url)
+    }
+
     /// The configuration of this process: its environment variables and `./crawlee.json`.
     ///
     /// # Panics
@@ -333,7 +396,7 @@ impl Configuration {
     }
 
     /// [`from_sources`](Self::from_sources), returning an invalid value as an error: a number or
-    /// a date that does not parse, here or in the settings crawlee-rs reads.
+    /// a date that does not parse, or a string of the file that is not one, here or in the settings crawlee-rs reads.
     pub fn try_from_sources(
         env: impl Fn(&str) -> Option<String>,
         file: Option<String>,
@@ -359,7 +422,7 @@ impl Configuration {
         let is_at_home = sources.bool_or(&["APIFY_IS_AT_HOME"], "isAtHome", false);
         // The whole machine belongs to the Actor on the platform.
         let memory_ratio_set = sources
-            .string(&["APIFY_AVAILABLE_MEMORY_RATIO", "CRAWLEE_AVAILABLE_MEMORY_RATIO"], "availableMemoryRatio")
+            .named(&["APIFY_AVAILABLE_MEMORY_RATIO", "CRAWLEE_AVAILABLE_MEMORY_RATIO"], "availableMemoryRatio")
             .is_some();
         if is_at_home && !memory_ratio_set {
             crawlee.available_memory_ratio = 1.0;
@@ -373,49 +436,50 @@ impl Configuration {
         Ok(Configuration {
             crawlee,
             is_at_home,
-            token: sources.string(&["APIFY_TOKEN"], "token"),
-            api_base_url: sources.string_or(&["APIFY_API_BASE_URL"], "apiBaseUrl", "https://api.apify.com/"),
+            token: sources.string(&["APIFY_TOKEN"], "token")?,
+            api_base_url: sources.string_or(&["APIFY_API_BASE_URL"], "apiBaseUrl", "https://api.apify.com/")?,
             api_public_base_url: sources.string_or(
                 &["APIFY_API_PUBLIC_BASE_URL"],
                 "apiPublicBaseUrl",
                 "https://api.apify.com",
-            ),
+            )?,
             api_zstd_level: 1,
             default_dataset_id: sources.string_or(
                 &["ACTOR_DEFAULT_DATASET_ID", "APIFY_DEFAULT_DATASET_ID"],
                 "defaultDatasetId",
                 "default",
-            ),
+            )?,
             default_key_value_store_id: sources.string_or(
                 &["ACTOR_DEFAULT_KEY_VALUE_STORE_ID", "APIFY_DEFAULT_KEY_VALUE_STORE_ID"],
                 "defaultKeyValueStoreId",
                 "default",
-            ),
+            )?,
             default_request_queue_id: sources.string_or(
                 &["ACTOR_DEFAULT_REQUEST_QUEUE_ID", "APIFY_DEFAULT_REQUEST_QUEUE_ID"],
                 "defaultRequestQueueId",
                 "default",
-            ),
+            )?,
             input_key: sources.string_or(
                 &["ACTOR_INPUT_KEY", "APIFY_INPUT_KEY", "CRAWLEE_INPUT_KEY"],
                 "inputKey",
                 "INPUT",
-            ),
+            )?,
             metamorph_after_sleep: Duration::from_millis(
                 sources
                     .number(&["APIFY_METAMORPH_AFTER_SLEEP_MILLIS"], "metamorphAfterSleepMillis")?
                     .unwrap_or(300_000),
             ),
             actor_events_ws_url: sources
-                .string(&["ACTOR_EVENTS_WEBSOCKET_URL", "APIFY_ACTOR_EVENTS_WS_URL"], "actorEventsWsUrl"),
-            actor_id: sources.string(&["ACTOR_ID", "APIFY_ACTOR_ID"], "actorId"),
-            actor_run_id: sources.string(&["ACTOR_RUN_ID", "APIFY_ACTOR_RUN_ID"], "actorRunId"),
-            actor_task_id: sources.string(&["ACTOR_TASK_ID", "APIFY_ACTOR_TASK_ID"], "actorTaskId"),
-            actor_build_id: sources.string(&["ACTOR_BUILD_ID", "APIFY_ACTOR_BUILD_ID"], "actorBuildId"),
-            actor_build_number: sources.string(&["ACTOR_BUILD_NUMBER", "APIFY_ACTOR_BUILD_NUMBER"], "actorBuildNumber"),
-            actor_build_tags: sources.list(&["ACTOR_BUILD_TAGS"], "actorBuildTags"),
-            actor_full_name: sources.string(&["ACTOR_FULL_NAME"], "actorFullName"),
-            workflow_key: sources.string(&["APIFY_WORKFLOW_KEY"], "workflowKey"),
+                .string(&["ACTOR_EVENTS_WEBSOCKET_URL", "APIFY_ACTOR_EVENTS_WS_URL"], "actorEventsWsUrl")?,
+            actor_id: sources.string(&["ACTOR_ID", "APIFY_ACTOR_ID"], "actorId")?,
+            actor_run_id: sources.string(&["ACTOR_RUN_ID", "APIFY_ACTOR_RUN_ID"], "actorRunId")?,
+            actor_task_id: sources.string(&["ACTOR_TASK_ID", "APIFY_ACTOR_TASK_ID"], "actorTaskId")?,
+            actor_build_id: sources.string(&["ACTOR_BUILD_ID", "APIFY_ACTOR_BUILD_ID"], "actorBuildId")?,
+            actor_build_number: sources
+                .string(&["ACTOR_BUILD_NUMBER", "APIFY_ACTOR_BUILD_NUMBER"], "actorBuildNumber")?,
+            actor_build_tags: sources.list(&["ACTOR_BUILD_TAGS"], "actorBuildTags")?,
+            actor_full_name: sources.string(&["ACTOR_FULL_NAME"], "actorFullName")?,
+            workflow_key: sources.string(&["APIFY_WORKFLOW_KEY"], "workflowKey")?,
             started_at: sources.date(&["ACTOR_STARTED_AT", "APIFY_STARTED_AT"], "startedAt")?,
             timeout_at: sources.date(&["ACTOR_TIMEOUT_AT", "APIFY_TIMEOUT_AT"], "timeoutAt")?,
             max_paid_dataset_items: sources.number(&["ACTOR_MAX_PAID_DATASET_ITEMS"], "maxPaidDatasetItems")?,
@@ -427,30 +491,30 @@ impl Configuration {
                 &["ACTOR_WEB_SERVER_URL", "APIFY_CONTAINER_URL"],
                 "containerUrl",
                 "http://localhost:4321",
-            ),
+            )?,
             standby_port: sources.number(&["ACTOR_STANDBY_PORT"], "standbyPort")?.unwrap_or(4321),
-            standby_url: sources.string(&["ACTOR_STANDBY_URL"], "standbyUrl"),
-            proxy_hostname: sources.string_or(&["APIFY_PROXY_HOSTNAME"], "proxyHostname", "proxy.apify.com"),
-            proxy_password: sources.string(&["APIFY_PROXY_PASSWORD"], "proxyPassword"),
+            standby_url: sources.string(&["ACTOR_STANDBY_URL"], "standbyUrl")?,
+            proxy_hostname: sources.string_or(&["APIFY_PROXY_HOSTNAME"], "proxyHostname", "proxy.apify.com")?,
+            proxy_password: sources.string(&["APIFY_PROXY_PASSWORD"], "proxyPassword")?,
             proxy_port: sources.number(&["APIFY_PROXY_PORT"], "proxyPort")?.unwrap_or(8000),
             proxy_status_url: sources.string_or(
                 &["APIFY_PROXY_STATUS_URL"],
                 "proxyStatusUrl",
                 "http://proxy.apify.com",
-            ),
-            user_id: sources.string(&["APIFY_USER_ID"], "userId"),
+            )?,
+            user_id: sources.string(&["APIFY_USER_ID"], "userId")?,
             user_is_paying: sources.bool_or(&["APIFY_USER_IS_PAYING"], "userIsPaying", false),
-            actor_permission_level: sources.string(&["ACTOR_PERMISSION_LEVEL"], "actorPermissionLevel"),
+            actor_permission_level: sources.string(&["ACTOR_PERMISSION_LEVEL"], "actorPermissionLevel")?,
             input_secrets_private_key_passphrase: sources
-                .string(&["APIFY_INPUT_SECRETS_PRIVATE_KEY_PASSPHRASE"], "inputSecretsPrivateKeyPassphrase"),
+                .string(&["APIFY_INPUT_SECRETS_PRIVATE_KEY_PASSPHRASE"], "inputSecretsPrivateKeyPassphrase")?,
             input_secrets_private_key_file: sources
-                .string(&["APIFY_INPUT_SECRETS_PRIVATE_KEY_FILE"], "inputSecretsPrivateKeyFile"),
+                .string(&["APIFY_INPUT_SECRETS_PRIVATE_KEY_FILE"], "inputSecretsPrivateKeyFile")?,
             max_total_charge_usd,
-            meta_origin: sources.string(&["APIFY_META_ORIGIN"], "metaOrigin"),
+            meta_origin: sources.string(&["APIFY_META_ORIGIN"], "metaOrigin")?,
             test_pay_per_event: sources.bool_or(&["ACTOR_TEST_PAY_PER_EVENT"], "testPayPerEvent", false),
-            actor_pricing_info: sources.string(&["APIFY_ACTOR_PRICING_INFO"], "actorPricingInfo"),
-            charged_event_counts: sources.string(&["APIFY_CHARGED_ACTOR_EVENT_COUNTS"], "chargedEventCounts"),
-            actor_storages_json: sources.string(&["ACTOR_STORAGES_JSON"], "actorStoragesJson"),
+            actor_pricing_info: sources.string(&["APIFY_ACTOR_PRICING_INFO"], "actorPricingInfo")?,
+            charged_event_counts: sources.string(&["APIFY_CHARGED_ACTOR_EVENT_COUNTS"], "chargedEventCounts")?,
+            actor_storages_json: sources.string(&["ACTOR_STORAGES_JSON"], "actorStoragesJson")?,
             auto_memoize_child_runs: sources.bool_or(&["APIFY_AUTO_MEMOIZE_CHILD_RUNS"], "autoMemoizeChildRuns", false),
             storage_client_options: match sources.file.get("storageClientOptions") {
                 None | Some(Value::Null) => StorageClientOptions::default(),
@@ -504,16 +568,49 @@ mod tests {
     fn storage_client_options_come_from_the_file() {
         assert_eq!(configuration(&[], None).storage_client_options, StorageClientOptions::default());
         let file = r#"{"storageClientOptions": {"maxRetries": 5, "minDelayBetweenRetriesMillis": 250,
-            "timeoutMaxSecs": 60, "headers": {"x-integration": "test"}, "other": true}}"#;
+            "timeoutMaxSecs": 60, "headers": {"x-integration": "test"}, "token": "other",
+            "baseUrl": "https://api.test", "publicBaseUrl": "https://public.test", "compression": "gzip",
+            "userAgentSuffix": ["A/1", "B/2"], "storageDir": "elsewhere"}}"#;
         let options = configuration(&[], Some(file)).storage_client_options;
         assert_eq!(options.max_retries, Some(5));
         assert_eq!(options.min_delay_between_retries, Some(Duration::from_millis(250)));
         assert_eq!(options.timeout_max, Some(Duration::from_secs(60)));
         assert_eq!(options.timeout_short, None);
         assert_eq!(options.headers, [("x-integration".to_owned(), "test".to_owned())]);
-        let invalid = try_configuration(&[], Some(r#"{"storageClientOptions": {"maxRetries": "many"}}"#));
-        assert_eq!(invalid.unwrap_err().name, "storageClientOptions.maxRetries");
+        assert_eq!(options.token.as_deref(), Some("other"));
+        assert_eq!(options.base_url.as_deref(), Some("https://api.test"));
+        assert_eq!(options.public_base_url.as_deref(), Some("https://public.test"));
+        assert_eq!(options.user_agent_suffix.as_deref(), Some("A/1; B/2"));
+        assert_eq!(options.compression, Some(RequestCompression::Gzip));
+        for (key, value) in [
+            ("maxRetries", r#""many""#),
+            ("maxRetries", "2.5"),
+            ("timeoutShortSecs", "0"),
+            ("token", "5"),
+            ("userAgentSuffix", "[1]"),
+            ("compression", r#""lzma""#),
+            ("unknown", "true"),
+        ] {
+            let invalid = try_configuration(&[], Some(&format!(r#"{{"storageClientOptions": {{"{key}": {value}}}}}"#)));
+            assert_eq!(invalid.expect_err(key).name, format!("storageClientOptions.{key}"));
+        }
         assert!(try_configuration(&[], Some(r#"{"storageClientOptions": 3}"#)).is_err());
+    }
+
+    /// Only the numbers and booleans of `crawlee.json` are read from any type, as in JS.
+    #[test]
+    fn strings_of_the_file_must_be_strings() {
+        for file in [r#"{"inputKey": 5}"#, r#"{"token": true}"#, r#"{"userId": ["a"]}"#, r#"{"actorBuildTags": 1}"#] {
+            let invalid = try_configuration(&[], Some(file));
+            assert_eq!(invalid.expect_err(file).expected, "a string");
+        }
+        let config = configuration(&[], Some(r#"{"actorBuildTags": ["a", "b"]}"#));
+        assert_eq!(config.actor_build_tags, Some(vec!["a".to_owned(), "b".to_owned()]));
+        // The variable wins, and the file's value is not read.
+        let config = configuration(&[("APIFY_INPUT_KEY", "KEY")], Some(r#"{"inputKey": 5}"#));
+        assert_eq!(config.input_key, "KEY");
+        let config = configuration(&[], Some(r#"{"proxyPort": 9000, "userIsPaying": true, "standbyPort": "80"}"#));
+        assert_eq!((config.proxy_port, config.user_is_paying, config.standby_port), (9000, true, 80));
     }
 
     #[test]

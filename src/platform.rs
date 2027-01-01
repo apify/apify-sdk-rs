@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::actor::Actor;
-use crate::child_runs::{ChildRunClient, ChildRunRequest};
+use crate::child_runs::{ChildRunClient, ChildRunRequest, RunInput, start_waiting_for_resources};
 use crate::run_log::StreamedLog;
 
 /// The shortest run timeout `RunTimeout::Inherit` gives, as in JS.
@@ -53,7 +53,8 @@ pub struct CallOptions {
     /// Retry the start while the account lacks memory or Actor jobs for it (`waitForResources` of
     /// the API client).
     pub wait_for_resources: Option<WaitForResources>,
-    /// The content type of the input; JSON by default.
+    /// The content type of the input: `application/json` by default for [`Actor::call`], none for
+    /// [`Actor::call_raw`].
     pub content_type: Option<String>,
     /// The permission level of the run, instead of the Actor's.
     pub force_permission_level: Option<String>,
@@ -115,7 +116,8 @@ pub struct StartOptions {
     /// Retry the start while the account lacks memory or Actor jobs for it (`waitForResources` of
     /// the API client).
     pub wait_for_resources: Option<WaitForResources>,
-    /// The content type of the input; JSON by default.
+    /// The content type of the input: `application/json` by default for [`Actor::start`], none for
+    /// [`Actor::start_raw`].
     pub content_type: Option<String>,
     /// The permission level of the run, instead of the Actor's.
     pub force_permission_level: Option<String>,
@@ -385,7 +387,7 @@ pub struct MetamorphOptions {
     /// The build of the target Actor.
     pub build: Option<String>,
     /// The content type of the input: `application/json` by default for
-    /// [`Actor::metamorph`], `application/octet-stream` for [`Actor::metamorph_raw`].
+    /// [`Actor::metamorph`], none for [`Actor::metamorph_raw`].
     pub content_type: Option<String>,
     /// How long to wait for the platform to stop the container; default
     /// [`Configuration::metamorph_after_sleep`](crate::Configuration::metamorph_after_sleep).
@@ -440,7 +442,7 @@ impl Actor {
 
     fn timeout_secs(timeout: Option<RunTimeout>) -> Option<Option<i64>> {
         match timeout {
-            Some(RunTimeout::Duration(timeout)) => Some(Some(timeout.as_secs() as i64)),
+            Some(RunTimeout::Duration(timeout)) => Some(Some(whole_secs(timeout))),
             Some(RunTimeout::Inherit) => Some(Self::remaining_time_secs()),
             None => None,
         }
@@ -455,43 +457,50 @@ impl Actor {
     }
 
     /// Starts an Actor or a task (`kind`) and records its run. `request_timeout` replaces the client's timeout of the start request.
-    async fn start_run<T: Serialize>(
+    async fn start_run(
         kind: &'static str,
         id: &str,
-        input: Option<&T>,
+        input: Option<RunInput>,
         options: &RunStart,
         request_timeout: Option<apify_client::Timeout>,
     ) -> ApifyClientResult<ActorRun> {
         let custom_client = options.token.as_deref().map(Self::new_client);
         let client = custom_client.as_ref().unwrap_or(Self::client());
-        let start = Self::start_options(options);
+        let mut start = Self::start_options(options);
+        // Waited for here, where the waits are logged.
+        let wait_for_resources = start.wait_for_resources.take();
         let tracker = Self::child_run_tracker();
-        // The input is checked against the run recorded under the run name, as it is sent.
-        let has_run_name = options.run_name.is_some() || tracker.names_runs();
-        let checked_input = match input {
-            Some(input) if has_run_name => {
-                Some(serde_json::to_value(input).map_err(|err| ApifyClientError::InvalidArgument(err.to_string()))?)
-            }
-            _ => None,
-        };
         let request = ChildRunRequest {
             kind,
             id,
-            input: checked_input,
+            input: input.clone(),
             content_type: options.start.content_type.as_deref(),
             build: options.start.build.as_deref(),
             force_permission_level: options.start.force_permission_level.as_deref(),
             webhooks: options.start.webhooks.as_deref(),
         };
-        let start_once = move |start: ActorStartOptions| async move {
-            match (kind, request_timeout) {
-                ("task", Some(timeout)) => {
-                    client.task(id).with_timeout(timeout).start(input, task_start_options(start)).await
-                }
-                ("task", None) => client.task(id).start(input, task_start_options(start)).await,
-                (_, Some(timeout)) => client.actor(id).with_timeout(timeout).start(input, start).await,
-                (_, None) => client.actor(id).start(input, start).await,
+        let input = input.as_ref();
+        let start_once = |mut start: ActorStartOptions| async move {
+            if kind == "task" {
+                let client = match request_timeout {
+                    Some(timeout) => client.task(id).with_timeout(timeout),
+                    None => client.task(id),
+                };
+                let input = input.map(RunInput::to_raw_json).transpose()?;
+                return client.start(input.as_ref(), task_start_options(start)).await;
             }
+            let client = match request_timeout {
+                Some(timeout) => client.actor(id).with_timeout(timeout),
+                None => client.actor(id),
+            };
+            start.content_type = Some(RunInput::content_type(input, start.content_type));
+            match input {
+                Some(input) => client.start_raw(input.body(), start).await,
+                None => client.start(None::<&()>, start).await,
+            }
+        };
+        let start_once = move |start: ActorStartOptions| {
+            start_waiting_for_resources(wait_for_resources, move || start_once(start.clone()))
         };
         let start_new = || async move {
             if options.wait_for_capacity {
@@ -506,14 +515,14 @@ impl Actor {
 
     /// Starts an Actor or a task and waits for its run to finish. Like the client's `call`, but
     /// the run is recorded before it is waited for.
-    async fn call_run<T: Serialize>(
+    async fn call_run(
         kind: &'static str,
         id: &str,
-        input: Option<&T>,
+        input: Option<RunInput>,
         (options, run_wait): (RunStart, RunWait),
     ) -> ApifyClientResult<ActorRun> {
         let client = Self::client_for(options.token.as_deref());
-        let wait = run_wait.wait.map(|wait| wait.as_secs() as i64);
+        let wait = run_wait.wait.map(whole_secs);
         // As JS's `timeoutSecs: 'noTimeout'`: a start that takes long is waited for.
         let run = Self::start_run(kind, id, input, &options, Some(apify_client::Timeout::NoTimeout)).await?;
         let to = match run_wait.log {
@@ -523,7 +532,7 @@ impl Actor {
         };
         let streamed_log = match to {
             Some(to) => {
-                let token = options.token.as_deref().or(Self::configuration().token.as_deref());
+                let token = options.token.as_deref().or(Self::configuration().client_token());
                 match StreamedLog::start(&client, token, &run.id, None, to).await {
                     Ok(streamed_log) => Some(streamed_log),
                     Err(err) => {
@@ -552,7 +561,13 @@ impl Actor {
         input: Option<&T>,
         options: CallOptions,
     ) -> ApifyClientResult<ActorRun> {
-        Self::call_run("actor", actor_id, input, options.into()).await
+        Self::call_run("actor", actor_id, RunInput::json(input)?, options.into()).await
+    }
+
+    /// [`call`](Self::call) with an input sent as it is, of [`CallOptions::content_type`] (a string
+    /// or `Buffer` input in JS).
+    pub async fn call_raw(actor_id: &str, input: &[u8], options: CallOptions) -> ApifyClientResult<ActorRun> {
+        Self::call_run("actor", actor_id, Some(RunInput::raw(input)), options.into()).await
     }
 
     /// Starts an Actor without waiting for its run to finish.
@@ -561,7 +576,13 @@ impl Actor {
         input: Option<&T>,
         options: StartOptions,
     ) -> ApifyClientResult<ActorRun> {
-        Self::start_run("actor", actor_id, input, &options.into(), None).await
+        Self::start_run("actor", actor_id, RunInput::json(input)?, &options.into(), None).await
+    }
+
+    /// [`start`](Self::start) with an input sent as it is, of [`StartOptions::content_type`] (a
+    /// string or `Buffer` input in JS).
+    pub async fn start_raw(actor_id: &str, input: &[u8], options: StartOptions) -> ApifyClientResult<ActorRun> {
+        Self::start_run("actor", actor_id, Some(RunInput::raw(input)), &options.into(), None).await
     }
 
     /// Runs a task, with `input` overriding the task's input, and waits for the run to finish.
@@ -570,7 +591,7 @@ impl Actor {
         input: Option<&T>,
         options: CallTaskOptions,
     ) -> ApifyClientResult<ActorRun> {
-        Self::call_run("task", task_id, input, options.into()).await
+        Self::call_run("task", task_id, RunInput::json(input)?, options.into()).await
     }
 
     /// Starts a task, with `input` overriding the task's input, without waiting for the run to
@@ -580,7 +601,7 @@ impl Actor {
         input: Option<&T>,
         options: StartTaskOptions,
     ) -> ApifyClientResult<ActorRun> {
-        Self::start_run("task", task_id, input, &options.into(), None).await
+        Self::start_run("task", task_id, RunInput::json(input)?, &options.into(), None).await
     }
 
     /// Resurrects a finished run (`SUCCEEDED`, `FAILED`, `ABORTED` or `TIMED-OUT`): it goes back
@@ -635,8 +656,7 @@ impl Actor {
         input: Option<&T>,
         options: MetamorphOptions,
     ) -> ApifyClientResult<()> {
-        let input = input.map(serde_json::to_vec).transpose()?;
-        Self::metamorph_with(target_actor_id, input, "application/json; charset=utf-8", options).await
+        Self::metamorph_with(target_actor_id, RunInput::json(input)?, options).await
     }
 
     /// [`metamorph`](Self::metamorph) with an input sent as it is, of
@@ -646,14 +666,12 @@ impl Actor {
         input: &[u8],
         options: MetamorphOptions,
     ) -> ApifyClientResult<()> {
-        Self::metamorph_with(target_actor_id, Some(input.to_vec()), "application/octet-stream", options).await
+        Self::metamorph_with(target_actor_id, Some(RunInput::raw(input)), options).await
     }
 
-    /// Metamorphs with `input` of [`MetamorphOptions::content_type`], or else `default_content_type`.
     async fn metamorph_with(
         target_actor_id: &str,
-        input: Option<Vec<u8>>,
-        default_content_type: &str,
+        input: Option<RunInput>,
         options: MetamorphOptions,
     ) -> ApifyClientResult<()> {
         if !Self::is_at_home() {
@@ -671,11 +689,11 @@ impl Actor {
             },
             err => ApifyClientError::Http(err.to_string()),
         })?;
-        let content_type = options.content_type.unwrap_or_else(|| default_content_type.to_owned());
+        let content_type = RunInput::content_type(input.as_ref(), options.content_type);
         let metamorph = apify_client::RunMetamorphOptions { build: options.build, content_type: Some(content_type) };
         let run = Self::client().run(run_id);
         match input {
-            Some(input) => run.metamorph_raw(target_actor_id, &input, metamorph).await?,
+            Some(input) => run.metamorph_raw(target_actor_id, input.body(), metamorph).await?,
             None => run.metamorph(target_actor_id, None::<&()>, metamorph).await?,
         };
         tokio::time::sleep(options.after_sleep.unwrap_or(Self::configuration().metamorph_after_sleep)).await;
@@ -730,6 +748,12 @@ impl Actor {
             ApifyClientError::InvalidArgument("Environment variable ACTOR_RUN_ID is not set!".to_owned())
         })
     }
+}
+
+/// The seconds of `duration`, which the API takes as a whole number, a part of one rounded up: 0 has
+/// a meaning of its own.
+fn whole_secs(duration: Duration) -> i64 {
+    (duration.as_secs() + u64::from(duration.subsec_nanos() > 0)) as i64
 }
 
 /// The options of a task's run from those of an Actor's. A task has no `content_type` (its input

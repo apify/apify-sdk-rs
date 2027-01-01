@@ -52,14 +52,16 @@ These differences exist to make runs cheaper or faster.
   still deduplicates them), the pending ones in their order, those in progress last (they finish
   there). The queue moves at once on `migrating` and `aborting`. Requests left in memory when a
   run ends are not written: a run that succeeds left them on purpose (by stopping or aborting
-  its crawl), and one that fails ends there. A short run makes one request queue API call, so unlike in JS its queue stays empty
-  in the Apify console: during `Actor::init`, beside the reads of the input and the other records,
-  it lists one request of the default queue (the listing is consistent, unlike the queue's
-  counters, which can lag for seconds after the writes of a previous container). If the queue
-  holds any request, handled or not, as after a migration or a resurrection of a run that moved
-  it, it is used on the platform from the start; if the listing fails, too. Nothing else tells a
-  restarted run apart. A short run that is resurrected starts its queue over, as nothing of it
-  was stored. Named, aliased and shared queues are on the platform from the start.
+  its crawl), and one that fails ends there. With the run option `restartOnError`, a run that fails
+  in its first 30 s thus starts its queue over, and pushes its items again. A short run makes one
+  request queue API call, so unlike in JS its queue stays empty in the Apify console: during
+  `Actor::init`, beside the reads of the input and the other records, it lists one request of the
+  default queue (the listing is consistent, unlike the queue's counters, which can lag for seconds
+  after the writes of a previous container). If the queue holds any request, handled or not, as
+  after a migration or a resurrection of a run that moved it, it is used on the platform from the
+  start; if the listing fails, too. Nothing else tells a restarted run apart. A short run that is
+  resurrected starts its queue over, as nothing of it was stored. Named, aliased and shared queues
+  are on the platform from the start.
 - **Buffered pushes.** `Actor::push_data_buffered`, `push_data_and_charge_buffered` and
   `push_data_buffered_with`, which an Actor uses instead of the pushes JS has, batch the items:
   a batch is stored 0.5 s after its first push (`InitOptions::push_buffer_window`), or as soon
@@ -68,7 +70,9 @@ These differences exist to make runs cheaper or faster.
   (`InitOptions::unbuffered_first_pushes`) are stored at once, so that the first results, and all
   of a short run's, come without the delay. The budget is reserved at once, and
   the returned `BufferedPush` can be awaited for what was stored. Buffered items are stored on
-  every `PersistState` event and at the exit.
+  every `PersistState` event and at the exit. They are not part of a request handler's storage
+  transaction: unlike those of `pushData`, the items a handler pushed before it failed are stored,
+  and its retry pushes them again.
 
 ### Run time and latency
 
@@ -99,7 +103,9 @@ These differences exist to make runs cheaper or faster.
   short critical section and sent to the platform after, so concurrent pushes and charges do not
   wait for each other's API calls (JS holds its charge lock across the call). Charge calls can
   then reach the platform in another order than they were counted, and a charge in flight holds
-  its share of the budget until it fails and is taken back.
+  its share of the budget until it fails and is taken back. It is also in the counts persisted
+  meanwhile, so a container that dies before the charge lands leaves an event counted that was
+  not charged. In JS, which counts after the call, it can leave one charged that is not counted.
 - **A Server Actor run fetches the run and the Actor only when charging needs them.** In
   standby, the JS SDK's `init` starts fetching both, whatever the pricing. Here they are fetched,
   at the same time, only when the environment has no pricing or the run may be multi-tenant (an
@@ -117,6 +123,13 @@ These differences exist to make runs cheaper or faster.
   error of the storage teardown is swallowed by the `catch` around the teardown, and the process
   exits at once, without the terminal status message. Here the error is logged and the status
   message is set. On the timeout, neither SDK sets it.
+- **`exit` ends whatever it waits for.** JS starts the timeout after the listeners of the final
+  `persistState`, so one that never ends keeps the process alive for ever. Here those listeners
+  have the same timeout, and then the rest has it as in JS. Reaching it is logged as an error,
+  where JS is silent.
+- **A late retry of a status message does not replace a newer one.** In both SDKs, an update that
+  takes over 1 s is not waited for, but goes on being retried. In JS it can then land after a
+  later message. Here it is given up once a later message is set.
 - **"At home" has one source.** The JS SDK reads `APIFY_IS_AT_HOME` both through `Configuration`
   (coerced like a boolean, so `0` and `false` are false) and directly with `!!process.env[...]` (so
   any non-empty value is true), so with `APIFY_IS_AT_HOME=0` parts of the SDK think the run is on
@@ -127,7 +140,7 @@ These differences exist to make runs cheaper or faster.
   where JS takes it, though it rejects the other invalid numbers, and fails only when it listens.
 - **A local input schema without `properties` has no defaults.** JS's `getInput` throws a
   `TypeError` for it (`Object.entries(undefined)`). A malformed `actor.json` or schema file fails
-  as in JS.
+  on both sides, here with an `ActorInputError` and in JS with a `SyntaxError`.
 - **Removing listeners needs their id.** In JS, `Actor.off(event)` without a listener removes
   every listener of the event, the SDK's own included (the graceful `aborting`/`migrating`
   handlers and the status message forwarder). Here `Actor::off` takes the `ActorListenerId` that
@@ -190,20 +203,27 @@ These follow from Rust's types, or keep the API idiomatic where JS's shape would
   `APIFY_LOG_LEVEL`; `RUST_LOG`, when set, wins. A line is the time, the level, the target and
   the fields, as `tracing` writes them; like JS, it leaves out the spans the event is in. With
   `APIFY_LOG_FORMAT=json`, a line is the JSON object of JS, with the target where JS has the
-  prefix.
+  prefix. An error in a line is its message, without the stack that JS adds to some.
 - **Arguments are checked by their types, not at run time.** JS validates the arguments of its
   functions with zod (`ow` before), and warns when the installed crawlee version differs from
   its own. Here the types reject what JS's validation would, and Cargo resolves one crawlee-rs
   version, re-exported as `apify::crawlee`.
-- **Inputs of child runs are JSON.** `Actor::start`, `call` and the others for tasks serialize the
-  input as JSON, a string too, so `run_name` and `APIFY_AUTO_MEMOIZE_CHILD_RUNS` check it unless
-  its `content_type` is another one. In JS, a string or a buffer without a content type, and a
-  stream, are sent as they are and do not count as JSON either.
+- **Inputs sent as they are have functions of their own.** `Actor::start`, `call` and `metamorph`
+  serialize the input as JSON, a string too, whatever its `content_type`. `Actor::start_raw`,
+  `call_raw` and `metamorph_raw` send bytes as they are, as JS sends a string or a buffer. Streams
+  are not taken.
+- **No `timeoutSecs` and `signal` options.** In JS, `call`, `start`, `callTask`, `startTask` and
+  others take both for their API requests. Here dropping the future of a call cancels it, and the
+  timeouts are those of the API client.
+- **Waiting for a run asks the API for whole seconds, rounded down.** The `apify-client` crate does
+  so, where the JS client rounds to the nearest second. A call that waits up to 5 s asks the API to
+  wait 4 s, then polls for the last one. The wait takes as long.
 - **No browser variables.** `APIFY_HEADLESS`, `APIFY_XVFB` and the other browser settings are not
   read until crawlee-rs has browser crawlers (their names are in `env_vars`).
 - **The proxy API is crawlee-rs's.** Proxy infos are crawlee-rs `ProxyInfo`s, and custom URL
   functions are crawlee-rs's (`crawlee::ProxyConfiguration::with_new_url_function`), not a
-  `newUrlFunction` option. `ProxyConfiguration::new` (and `Actor::create_proxy_configuration`)
+  `newUrlFunction` option. An option that is `null` in JSON counts as not set, where JS rejects
+  it. `ProxyConfiguration::new` (and `Actor::create_proxy_configuration`)
   does what JS's constructor and `initialize` do, so there is no `initialize`.
 - **`systemInfo` becomes a crawlee-rs `SystemInfo`.** When the platform's event leaves out the
   total memory, the run's memory limit stands in for it.
@@ -235,4 +255,11 @@ These follow from Rust's types, or keep the API idiomatic where JS's shape would
   one at a time. After a refusal, none of them is tried for 10 s, then every second. Once the run
   is aborting, migrating or exiting, the waiting starts fail. A call that returns the run recorded
   under its `run_name` starts nothing, so it does not wait. It is off by default.
-- **Debug logs of each API call** have no JS counterpart.
+- **Debug logs of each API call** have no JS counterpart. `LogOptions::buffer_startup_debug` keeps
+  the debug lines logged before the log level is set, and writes them if it turns out to be debug.
+- **JavaScript semantics for ported code.** The `js` module and the `js_object!` macro format,
+  parse and order values as JavaScript does.
+- **CPU profiles.** With the `cpu-profile` feature, a run saves a sampling CPU profile of itself to
+  the default key-value store.
+- **The HTTP backend of the API clients is public.** `client::ReqwestBackend` and
+  `RateLimitCounter` are for an `apify-client` client made without the SDK.

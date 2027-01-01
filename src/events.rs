@@ -14,7 +14,8 @@ use crawlee::core::{Event, EventManager, SystemInfo};
 use futures_util::StreamExt as _;
 use serde_json::Value;
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio_tungstenite::tungstenite::{Error, Message};
 
 /// Names of the events the platform sends (`ACTOR_EVENT_NAMES` in `@apify/consts`).
 pub mod names {
@@ -111,24 +112,32 @@ async fn open(url: &str) -> Result<Socket, String> {
 }
 
 /// Relays the messages of `socket` until it closes, and returns the close code (1005 for a close
-/// without one, 1006 for a connection lost without a close).
-async fn relay_until_closed(mut socket: Socket, events: &EventManager, memory_limit_bytes: Option<u64>) -> u16 {
+/// without one, 1006 for a connection lost without a close) and reason.
+async fn relay_until_closed(
+    mut socket: Socket,
+    events: &EventManager,
+    memory_limit_bytes: Option<u64>,
+) -> (u16, String) {
     while let Some(message) = socket.next().await {
         let text = match message {
             Ok(Message::Text(text)) => text.to_string(),
             Ok(Message::Binary(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
-            Ok(Message::Close(frame)) => return frame.map_or(1005, |frame| frame.code.into()),
+            Ok(Message::Close(frame)) => {
+                return frame.map_or((1005, String::new()), |frame| (frame.code.into(), frame.reason.to_string()));
+            }
             Ok(_) => continue,
+            // A lost connection is not an error, as in JS.
+            Err(Error::Io(_) | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => break,
             Err(err) => {
                 tracing::error!("Platform events websocket error: {err}");
-                return 1006;
+                break;
             }
         };
         if !text.is_empty() && !relay(&text, events, memory_limit_bytes) {
             tracing::error!("Cannot parse Actor event: {text}");
         }
     }
-    1006
+    (1006, String::new())
 }
 
 /// Connects to the platform's event websocket and relays its messages to `events`. Fails when the
@@ -145,19 +154,24 @@ pub(crate) async fn connect(
         let mut backoff: Option<Backoff> = None;
         loop {
             let opened_at = Instant::now();
-            let code = relay_until_closed(socket, &events, memory_limit_bytes).await;
+            let (code, reason) = relay_until_closed(socket, &events, memory_limit_bytes).await;
+            let reason = Value::from(reason);
             if NON_RETRYABLE_CLOSE_CODES.contains(&code) {
                 tracing::error!(
-                    "Connection to platform events websocket was closed with a non-retryable code (code={code}); not \
-                     reconnecting. No further platform events will be received for the rest of this run, so migration \
+                    "Connection to platform events websocket was closed with a non-retryable code (code={code}, \
+                     reason={reason}); not reconnecting. No further platform events will be received for the rest of this run, so migration \
                      and abort handling (e.g. persisting state before a migration) is now disabled."
                 );
                 return;
             }
             if CLEAN_CLOSE_CODES.contains(&code) {
-                tracing::info!("Connection to platform events websocket was closed (code={code}), reconnecting...");
+                tracing::info!(
+                    "Connection to platform events websocket was closed (code={code}, reason={reason}), reconnecting..."
+                );
             } else {
-                tracing::warn!("Connection to platform events websocket was lost (code={code}), reconnecting...");
+                tracing::warn!(
+                    "Connection to platform events websocket was lost (code={code}, reason={reason}), reconnecting..."
+                );
             }
             // A healthy connection is reopened at once; the first rapid drop too, the next ones back off.
             let mut delay = Duration::ZERO;

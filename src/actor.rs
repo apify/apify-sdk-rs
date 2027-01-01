@@ -225,7 +225,7 @@ struct StatusMessages {
     sending: tokio::sync::Mutex<()>,
     /// The number of the last update made, and of the last one sent.
     made: AtomicU64,
-    sent: AtomicU64,
+    sent: tokio::sync::watch::Sender<u64>,
     /// The updates sent in the background, which `exit` waits for.
     in_background: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -778,8 +778,9 @@ impl Actor {
 
     /// Ends the run: stops the events (after a final `PersistState`), waits for their listeners,
     /// tears the storages down, sets the terminal status message and exits the process with
-    /// [`ExitOptions::exit_code`]. If this takes longer than [`ExitOptions::timeout`], the process
-    /// exits anyway. Returns only with [`ExitOptions::exit`] set to `false`.
+    /// [`ExitOptions::exit_code`]. If the listeners of the final `PersistState`, or then the rest,
+    /// take longer than [`ExitOptions::timeout`], it goes on without them. Returns only with
+    /// [`ExitOptions::exit`] set to `false`.
     ///
     /// A call while another exit is in progress does nothing but wait for it (JS skips it, and its
     /// process stays alive until the first exit ends it; here, returning could end `main` and drop
@@ -805,7 +806,9 @@ impl Actor {
         // Saves the charged event counts one last time, so that a resurrected run continues from them.
         state().charging.teardown().await;
         let started = Instant::now();
-        events.close().await;
+        // Waits for the listeners of the final `PersistState`, which may never end. This has the
+        // timeout to itself, so that slow saves take no time from the teardown below.
+        let _ = tokio::time::timeout(options.timeout, events.close()).await;
         // No platform event is relayed past this point: an `aborting` or `migrating` arriving
         // mid-exit must not run their listeners (JS closes the socket with the events).
         if let Some(websocket) = state().websocket.lock().take() {
@@ -836,7 +839,7 @@ impl Actor {
             state().push_buffer.flush().await;
             let started = Instant::now();
             // The status messages still being set must not overwrite the terminal one.
-            let (teardown, ()) = tokio::join!(state().storage.teardown(), Self::wait_for_status_messages());
+            let (teardown, ()) = tokio::join!(Self::tear_down_storage(), Self::wait_for_status_messages());
             if let Err(err) = teardown {
                 tracing::error!("Tearing down the storage failed: {err}");
             }
@@ -859,6 +862,17 @@ impl Actor {
         Self::child_run_tracker().reset_abort().await;
     }
 
+    /// Tears the storage down, with a log line when that takes more than a second.
+    async fn tear_down_storage() -> crawlee::core::StorageResult<()> {
+        let teardown = state().storage.teardown();
+        tokio::pin!(teardown);
+        if let Ok(result) = tokio::time::timeout(Duration::from_secs(1), &mut teardown).await {
+            return result;
+        }
+        tracing::info!("Waiting for the storage to write its state to file system.");
+        teardown.await
+    }
+
     /// [`exit`](Self::exit) with exit code 1, unless `options` set one.
     pub async fn fail(options: ExitOptions) {
         let exit_code = Some(options.exit_code.unwrap_or(1));
@@ -866,7 +880,9 @@ impl Actor {
     }
 
     /// Sets the status message of the run, and logs it. Returns the updated run, or `None` when no
-    /// run was updated: off the platform, or when the update failed or timed out (which is logged).
+    /// run was updated: off the platform, when the update failed or timed out (which is logged), or
+    /// when a later status message was set meanwhile. An update that timed out goes on being retried
+    /// in the background until a later one is set.
     pub async fn set_status_message(message: &str, options: StatusMessageOptions) -> Option<ActorRun> {
         Self::log_status_message(message, options.level);
         Self::update_run_status_message(message, options.is_terminal).await
@@ -908,8 +924,7 @@ impl Actor {
     /// updates in the background, which it makes stale instead.
     async fn update_run_status_message(message: &str, is_terminal: bool) -> Option<ActorRun> {
         let number = Self::next_status_message_number();
-        state().status_messages.sent.fetch_max(number, Ordering::AcqRel);
-        Self::put_status_message(message, is_terminal).await
+        Self::put_status_message(number, message, is_terminal).await
     }
 
     /// The number of a new status message update, which orders it after those made before.
@@ -921,23 +936,40 @@ impl Actor {
     /// updates made before it, unless a later one was sent already.
     async fn send_status_message(number: u64, message: &str, is_terminal: bool) -> Option<ActorRun> {
         state().configuration.actor_run_id.as_ref()?;
-        let messages = &state().status_messages;
-        let _sending = messages.sending.lock().await;
-        if messages.sent.fetch_max(number, Ordering::AcqRel) > number {
-            tracing::debug!("Not setting the status message \"{message}\": a later one was set already");
-            return None;
-        }
-        Self::put_status_message(message, is_terminal).await
+        let _sending = state().status_messages.sending.lock().await;
+        Self::put_status_message(number, message, is_terminal).await
     }
 
-    /// Updates the status message of the run, for at most a second. Best effort: a failure or a
-    /// slow API is only logged.
-    async fn put_status_message(message: &str, is_terminal: bool) -> Option<ActorRun> {
+    /// Sends the `number`-th status message update, and waits for it for at most a second. After
+    /// that, it goes on being retried in the background, as in JS, but only until a later update
+    /// is sent, which a late retry must not overwrite. Best effort: a failure or a slow API is
+    /// only logged.
+    async fn put_status_message(number: u64, message: &str, is_terminal: bool) -> Option<ActorRun> {
         let run_id = state().configuration.actor_run_id.as_ref()?;
-        let body = serde_json::json!({ "statusMessage": message, "isStatusMessageTerminal": is_terminal });
-        let run = state().client.run(run_id.clone());
-        match tokio::time::timeout(STATUS_MESSAGE_TIMEOUT, run.update(&body)).await {
-            Ok(Ok(run)) => Some(run),
+        let mut body = serde_json::json!({ "statusMessage": message });
+        if is_terminal {
+            body["isStatusMessageTerminal"] = Value::Bool(true);
+        }
+        let sent = &state().status_messages.sent;
+        sent.send_modify(|sent| *sent = number.max(*sent));
+        let (run, mut sent) = (state().client.run(run_id.clone()), sent.subscribe());
+        let update = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = sent.wait_for(|sent| *sent > number) => None,
+                run = run.update(&body) => Some(run),
+            }
+        });
+        match tokio::time::timeout(STATUS_MESSAGE_TIMEOUT, update).await {
+            Ok(Ok(Some(Ok(run)))) => Some(run),
+            Ok(Ok(Some(Err(err)))) => {
+                tracing::warn!("Setting the status message failed: {err}");
+                None
+            }
+            Ok(Ok(None)) => {
+                tracing::debug!("Not setting the status message \"{message}\": a later one was set");
+                None
+            }
             Ok(Err(err)) => {
                 tracing::warn!("Setting the status message failed: {err}");
                 None
@@ -1036,9 +1068,21 @@ impl Actor {
         Ok(std::borrow::Cow::Owned(services.with_parts(None, Some(state().smart.suitable(true)?.clone()))))
     }
 
+    /// The default storage for an empty id, name or alias, as in JS.
+    fn or_default(id: &StorageIdentifier) -> &StorageIdentifier {
+        match id {
+            StorageIdentifier::Id(value) | StorageIdentifier::Name(value) | StorageIdentifier::Alias(value)
+                if value.is_empty() =>
+            {
+                &StorageIdentifier::Default
+            }
+            id => id,
+        }
+    }
+
     /// Opens a dataset of the run, the default one with [`StorageIdentifier::Default`].
     pub async fn open_dataset(id: &StorageIdentifier, options: OpenOptions) -> crawlee::core::StorageResult<Dataset> {
-        Self::services_for(options)?.open_dataset(id).await
+        Self::services_for(options)?.open_dataset(Self::or_default(id)).await
     }
 
     /// Opens a key-value store of the run, the default one with [`StorageIdentifier::Default`].
@@ -1046,7 +1090,7 @@ impl Actor {
         id: &StorageIdentifier,
         options: OpenOptions,
     ) -> crawlee::core::StorageResult<KeyValueStore> {
-        Self::services_for(options)?.open_key_value_store(id).await
+        Self::services_for(options)?.open_key_value_store(Self::or_default(id)).await
     }
 
     /// Opens a request queue of the run, the default one with [`StorageIdentifier::Default`].
@@ -1054,7 +1098,7 @@ impl Actor {
         id: &StorageIdentifier,
         options: OpenOptions,
     ) -> crawlee::core::StorageResult<RequestQueue> {
-        Self::services_for(options)?.open_request_queue(id).await
+        Self::services_for(options)?.open_request_queue(Self::or_default(id)).await
     }
 
     /// The pay-per-event charges of the run.
@@ -1357,9 +1401,15 @@ impl Actor {
         let store = state().services.open_key_value_store(&StorageIdentifier::Default).await?;
         let record = store.get_record(key).await?;
         let local = !configuration.is_at_home;
-        // Not a conflict check: under the file system backend, the record is the store directory's file.
+        // `null` is no input, as in JS.
+        let is_input = |input: &Input| *input != Input::Json(Value::Null);
         let store_input = match record {
             Some(record) => Some(crate::input::parse_input(record.value, record.content_type.as_deref(), &source)?),
+            None => None,
+        };
+        // Not a conflict check: under the file system backend, the record is the store directory's file.
+        let store_input = match store_input.filter(is_input) {
+            Some(input) => Some(input),
             // Where `apify run` writes the input, for a backend that does not read it (in-memory).
             None if local => {
                 let directory = configuration
@@ -1370,11 +1420,13 @@ impl Actor {
                 crate::input::read_input_file(&directory, "default key-value store directory", key).await?
             }
             None => None,
-        };
+        }
+        .filter(is_input);
         let working_directory_input = match local {
             true => crate::input::read_input_file(&working_directory(), "working directory", key).await?,
             false => None,
-        };
+        }
+        .filter(is_input);
         if store_input.is_some() && working_directory_input.is_some() {
             return Err(ActorInputError::new(
                 ActorInputErrorCode::MultipleFiles,

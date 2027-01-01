@@ -80,6 +80,8 @@ struct Data {
     run_updates: Vec<Value>,
     /// Starts, aborts, metamorphs and webhooks: `(call, query, body)`.
     platform_calls: Vec<(String, HashMap<String, String>, Value)>,
+    /// The inputs of starts and metamorphs as they were sent: `(content type, body)`.
+    inputs: Vec<(Option<String>, Vec<u8>)>,
     /// Runs started through the API, by id. They finish at once.
     runs: HashMap<String, Value>,
     /// Logs of runs, by id.
@@ -92,6 +94,8 @@ struct Data {
     removed_runs: std::collections::HashSet<String>,
     /// Statuses a run's next GETs return, one per GET, the last one kept.
     run_status_sequences: HashMap<String, std::collections::VecDeque<String>>,
+    /// How many of the next starts are refused for lack of memory on the account.
+    starts_over_memory: u32,
     /// How the next run updates go wrong, one per update.
     run_update_faults: std::collections::VecDeque<RunUpdateFault>,
 }
@@ -264,6 +268,16 @@ impl FakeApi {
 
     pub fn platform_calls(&self) -> Vec<(String, HashMap<String, String>, Value)> {
         self.shared.data.lock().platform_calls.clone()
+    }
+
+    /// The inputs of starts and metamorphs as they were sent: `(content type, body)`.
+    pub fn inputs(&self) -> Vec<(Option<String>, Vec<u8>)> {
+        self.shared.data.lock().inputs.clone()
+    }
+
+    /// Refuses the next `count` starts for lack of memory on the account.
+    pub fn refuse_starts_over_memory(&self, count: u32) {
+        self.shared.data.lock().starts_over_memory = count;
     }
 
     pub fn charge_idempotency_keys(&self) -> Vec<Option<String>> {
@@ -819,14 +833,25 @@ fn record_platform_call(shared: &Shared, call: String, query: HashMap<String, St
     shared.data.lock().platform_calls.push((call, query, body));
 }
 
+fn record_input(shared: &Shared, headers: &HeaderMap, body: &[u8]) {
+    let content_type = headers.get(header::CONTENT_TYPE).map(|value| value.to_str().unwrap().to_owned());
+    shared.data.lock().inputs.push((content_type, body.to_vec()));
+}
+
 async fn start_run(
     State(shared): State<Shared>,
     uri: axum::http::Uri,
     Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     record_platform_call(&shared, uri.path().to_owned(), query, &body);
+    record_input(&shared, &headers, &body);
     let mut data = shared.data.lock();
+    if data.starts_over_memory > 0 {
+        data.starts_over_memory -= 1;
+        return error(StatusCode::PAYMENT_REQUIRED, "actor-memory-limit-exceeded");
+    }
     let id = format!("child-{}", data.runs.len() + 1);
     let mut run = json!({ "id": id, "status": "SUCCEEDED", "startedAt": NOW });
     if let Some(actor) = uri.path().strip_prefix("/v2/actors/").and_then(|path| path.strip_suffix("/runs")) {
@@ -887,6 +912,9 @@ async fn run_action(
     body: Bytes,
 ) -> Response {
     record_platform_call(&shared, uri.path().to_owned(), query, &body);
+    if uri.path().ends_with("/metamorph") {
+        record_input(&shared, &headers, &body);
+    }
     if uri.path().ends_with("/charge") {
         let key = headers.get("idempotency-key").and_then(|key| key.to_str().ok()).map(str::to_owned);
         shared.data.lock().charge_idempotency_keys.push(key);

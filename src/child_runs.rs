@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use apify_client::clients::run::RunClient;
 use apify_client::models::ActorRun;
-use apify_client::{ApifyClient, ApifyClientError, ApifyClientResult};
+use apify_client::{ApifyClient, ApifyClientError, ApifyClientResult, WaitForResources};
 use crawlee::{Services, StorageIdentifier};
 use indexmap::IndexMap;
 use parking_lot::Mutex;
@@ -136,14 +136,67 @@ impl TrackingOptions {
     }
 }
 
+/// The input of a run, as a request sends it.
+#[derive(Clone, Debug)]
+pub(crate) enum RunInput {
+    /// A value serialized as JSON.
+    Json(bytes::Bytes),
+    /// Bytes sent as they are.
+    Raw(bytes::Bytes),
+}
+
+impl RunInput {
+    /// `input` as JSON; one that serializes to `null` is no input, as in JS.
+    pub(crate) fn json<T: Serialize>(input: Option<&T>) -> ApifyClientResult<Option<RunInput>> {
+        let body = input.map(serde_json::to_vec).transpose()?;
+        Ok(body.filter(|body| body != b"null").map(|body| RunInput::Json(body.into())))
+    }
+
+    pub(crate) fn raw(input: &[u8]) -> RunInput {
+        RunInput::Raw(bytes::Bytes::copy_from_slice(input))
+    }
+
+    pub(crate) fn body(&self) -> &[u8] {
+        match self {
+            RunInput::Json(body) | RunInput::Raw(body) => body,
+        }
+    }
+
+    /// The input of a task, whose client serializes it.
+    pub(crate) fn to_raw_json(&self) -> ApifyClientResult<Box<serde_json::value::RawValue>> {
+        Ok(serde_json::from_slice(self.body())?)
+    }
+
+    /// The content type to send `input` with: the one given, or JSON for a JSON input. Otherwise it
+    /// is empty, which [`ReqwestBackend`](crate::client::ReqwestBackend) sends as none, as JS does
+    /// (the API client would name one).
+    pub(crate) fn content_type(input: Option<&RunInput>, given: Option<String>) -> String {
+        match (given, input) {
+            (Some(given), _) => given,
+            (None, Some(RunInput::Json(_))) => "application/json".to_owned(),
+            (None, _) => String::new(),
+        }
+    }
+
+    /// The JSON document that the input holds, or why it is not sent as JSON (`toJsonInput` in JS).
+    fn to_json(&self, content_type: Option<&str>) -> Result<Value, String> {
+        if let Some(other_type) = content_type.filter(|name| !name.to_lowercase().contains("application/json")) {
+            return Err(format!("the content type of the input is \"{other_type}\""));
+        }
+        if matches!(self, RunInput::Raw(_)) && content_type.is_none() {
+            return Err("the input is binary data without a content type".to_owned());
+        }
+        serde_json::from_slice(self.body()).map_err(|err| format!("the input is not valid JSON ({err})"))
+    }
+}
+
 /// What a child run is started with, for the checksum of a run name: the Actor or task, the input
 /// as it is sent, and the run options that the checksum covers.
 pub(crate) struct ChildRunRequest<'a> {
     /// `actor` or `task`.
     pub kind: &'static str,
     pub id: &'a str,
-    /// The input, as JSON; `None` without one.
-    pub input: Option<Value>,
+    pub input: Option<RunInput>,
     pub content_type: Option<&'a str>,
     pub build: Option<&'a str>,
     pub force_permission_level: Option<&'a str>,
@@ -204,28 +257,28 @@ fn without_null_fields(value: &Value) -> Value {
 
 /// Hashes the Actor or task, the input, and the `build`, `force_permission_level` and `webhooks`
 /// options, as the API client sends them (`checksumRequest` in JS). An input that is not sent as
-/// JSON, under a content type other than JSON, is left out, or is an error without a `run_name`: an
-/// implicit one would map calls with different inputs to one run.
+/// JSON is left out, or is an error without a `run_name`: an implicit one would map calls with
+/// different inputs to one run.
 fn checksum_request(request: &ChildRunRequest<'_>, run_name: Option<&str>) -> ApifyClientResult<String> {
     use sha2::Digest;
 
     let mut checked = Map::new();
     checked.insert("id".to_owned(), Value::from(request.id));
     checked.insert("type".to_owned(), Value::from(request.kind));
-    if let Some(input) = request.input.as_ref().filter(|input| !input.is_null()) {
-        let other_type = request.content_type.filter(|name| !name.to_lowercase().contains("application/json"));
-        match (other_type, run_name) {
-            (None, _) => {
-                checked.insert("input".to_owned(), input.clone());
+    if let Some(input) = &request.input {
+        match (input.to_json(request.content_type), run_name) {
+            (Ok(Value::Null), _) => {}
+            (Ok(input), _) => {
+                checked.insert("input".to_owned(), input);
             }
-            (Some(other_type), Some(run_name)) => tracing::warn!(
-                "The input of child run \"{run_name}\" is not JSON (the content type of the input is \
-                 \"{other_type}\"), so it could not be checked against the recorded run."
+            (Err(reason), Some(run_name)) => tracing::warn!(
+                "The input of child run \"{run_name}\" is not JSON ({reason}), so it could not be checked against \
+                 the recorded run."
             ),
-            (Some(other_type), None) => {
+            (Err(reason), None) => {
                 return Err(invalid(format!(
-                    "An implicit run name needs a JSON input, but the content type of the input is \"{other_type}\". \
-                     Pass a `run_name`, or turn `auto_memoize_child_runs` off."
+                    "An implicit run name needs a JSON input, but {reason}. Pass a `run_name`, or turn \
+                     `auto_memoize_child_runs` off."
                 )));
             }
         }
@@ -682,6 +735,8 @@ impl ChildRunTracker {
         }
         let store = self.services.open_key_value_store(&StorageIdentifier::Default).await.map_err(storage_error)?;
         let stored: Option<Value> = store.get_value(CHILD_RUNS_KVS_KEY).await.map_err(storage_error)?;
+        // A `null` record holds no runs, as in JS.
+        let stored = stored.filter(|stored| !stored.is_null());
         let registry: Registry = serde_json::from_value(stored.unwrap_or_else(|| serde_json::json!({ "runs": {} })))
             .map_err(|err| {
                 ApifyClientError::InvalidResponse(format!(
@@ -885,6 +940,50 @@ impl CapacityQueue {
     }
 }
 
+/// Starts a run with `start`, tried again every 10 s, as `wait` says, while the account lacks the
+/// resources for it (`startWaitingForResources` of the JS client). The API client does the same, but
+/// without logging it.
+pub(crate) async fn start_waiting_for_resources<F, Fut>(
+    wait: Option<WaitForResources>,
+    start: F,
+) -> ApifyClientResult<ActorRun>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = ApifyClientResult<ActorRun>>,
+{
+    let wait = match wait {
+        None => return start().await,
+        Some(WaitForResources::Forever) => None,
+        Some(WaitForResources::ForSecs(secs)) if secs.is_nan() => {
+            return Err(invalid("`wait_for_resources` must be a number of seconds, not NaN"));
+        }
+        // One too long to represent never ends.
+        Some(WaitForResources::ForSecs(secs)) => Duration::try_from_secs_f64(secs.max(0.0)).ok(),
+    };
+    let started = Instant::now();
+    loop {
+        let err = match start().await {
+            Err(err) if is_capacity_error(&err) => err,
+            result => return result,
+        };
+        let remaining = wait.map_or(CAPACITY_COOLDOWN, |wait| wait.saturating_sub(started.elapsed()));
+        if remaining.is_zero() {
+            return Err(err);
+        }
+        let delay = remaining.min(CAPACITY_COOLDOWN);
+        tracing::info!(
+            "Not enough resources to start the run, retrying in {}s: {err}",
+            three_digits(delay.as_secs_f64())
+        );
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// A positive number rounded to three significant digits (`Number(x.toPrecision(3))` in JS).
+fn three_digits(number: f64) -> f64 {
+    format!("{number:.2e}").parse().unwrap_or(number)
+}
+
 fn is_capacity_error(err: &ApifyClientError) -> bool {
     err.as_api_error()
         .and_then(|err| err.error_type.as_deref())
@@ -932,6 +1031,10 @@ mod tests {
         force_permission_level: None,
         webhooks: None,
     };
+
+    fn json_input(input: &Value) -> Option<RunInput> {
+        RunInput::json(Some(input)).unwrap()
+    }
 
     const TRACKING: TrackingOptions = TrackingOptions {
         track_child_runs: true,
@@ -1157,6 +1260,30 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_start_waits_for_resources_as_long_as_it_is_told() {
+        let calls = AtomicUsize::new(0);
+        let start = || async {
+            match calls.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => Err(refusal("concurrent-runs-limit-exceeded")),
+                2 => Ok(run("child")),
+                _ => Err(refusal("actor-memory-limit-exceeded")),
+            }
+        };
+        let started = Instant::now();
+        let run = start_waiting_for_resources(Some(WaitForResources::Forever), start).await;
+        assert_eq!((run.unwrap().id.as_str(), started.elapsed().as_secs()), ("child", 20));
+
+        let started = Instant::now();
+        assert!(start_waiting_for_resources(Some(WaitForResources::ForSecs(15.0)), start).await.is_err());
+        assert_eq!((calls.load(Ordering::SeqCst), started.elapsed().as_secs()), (6, 15));
+        for wait in [None, Some(WaitForResources::ForSecs(0.0)), Some(WaitForResources::ForSecs(-1.0))] {
+            assert!(start_waiting_for_resources(wait, start).await.is_err());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 9, "a single attempt each");
+        assert_eq!([0.29956, 1.4949, 10.0].map(|secs| three_digits(secs).to_string()), ["0.3", "1.49", "10"]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn starts_go_one_at_a_time_and_other_errors_are_not_retried() {
         let queue = CapacityQueue::default();
         let (in_flight, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -1209,7 +1336,7 @@ mod tests {
             "eventTypes": ["ACTOR.RUN.SUCCEEDED"], "requestUrl": "https://e.com", "description": null
         })];
         let request = ChildRunRequest {
-            input: Some(input),
+            input: json_input(&input),
             build: Some("1.2"),
             webhooks: Some(&webhooks),
             content_type: Some("application/json; charset=utf-8"),
@@ -1219,14 +1346,14 @@ mod tests {
             checksum_request(&request, Some("n")).unwrap(),
             "84e58c277a8f1559771410f8f011c3d74485d3b8945b97bc0cb9cf0d3d2450db"
         );
-        let task = ChildRunRequest { kind: "task", input: Some(Value::Null), webhooks: Some(&[]), ..REQUEST };
+        let task = ChildRunRequest { kind: "task", input: json_input(&Value::Null), webhooks: Some(&[]), ..REQUEST };
         assert_eq!(
             checksum_request(&task, Some("n")).unwrap(),
             "3c34f2fcbb528d242ca21c586f70d94591b4e0cb05a16e95378cd3eec33d8ade"
         );
         let not_json = ChildRunRequest {
             kind: "task",
-            input: Some(serde_json::json!("<a/>")),
+            input: json_input(&serde_json::json!("<a/>")),
             content_type: Some("text/xml"),
             ..REQUEST
         };
@@ -1235,6 +1362,31 @@ mod tests {
             checksum_request(&task, Some("n")).unwrap(),
             "an input that is not JSON is not checked"
         );
+    }
+
+    /// An input sent as it is is checked as the JSON it holds under a JSON content type, and is not
+    /// JSON otherwise.
+    #[test]
+    fn a_raw_input_is_checked_under_a_json_content_type_only() {
+        let request =
+            |input: &[u8], content_type| ChildRunRequest { input: Some(RunInput::raw(input)), content_type, ..REQUEST };
+        let json = ChildRunRequest { input: json_input(&serde_json::json!({ "a": 1 })), ..REQUEST };
+        let raw = request(br#"{ "a": 1 }"#, Some("application/json"));
+        assert_eq!(checksum_request(&raw, None).unwrap(), checksum_request(&json, None).unwrap());
+        for (input, content_type, reason) in [
+            (&b"{}"[..], None, "the input is binary data without a content type"),
+            (b"{}", Some("text/plain"), "the content type of the input is \"text/plain\""),
+            (b"{", Some("application/json"), "the input is not valid JSON ("),
+        ] {
+            let request = request(input, content_type);
+            assert_eq!(
+                checksum_request(&request, Some("n")).unwrap(),
+                checksum_request(&REQUEST, Some("n")).unwrap(),
+                "left out"
+            );
+            let error = checksum_request(&request, None).unwrap_err().to_string();
+            assert!(error.contains(&format!("An implicit run name needs a JSON input, but {reason}")), "{error}");
+        }
     }
 
     /// An API that knows the runs in `runs` (by id, with their status) and answers 404 for others.
@@ -1338,7 +1490,7 @@ mod tests {
             tokio::task::yield_now().await;
             Ok(run(ids.lock().pop().unwrap()))
         };
-        let with_input = |input: Value| ChildRunRequest { id: "some-act-id", input: Some(input), ..REQUEST };
+        let with_input = |input: Value| ChildRunRequest { id: "some-act-id", input: json_input(&input), ..REQUEST };
         let request = with_input(serde_json::json!({ "foo": "bar" }));
 
         let (first, second) = tokio::join!(

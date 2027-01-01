@@ -179,7 +179,7 @@ impl std::fmt::Debug for ApifyStorageBackend {
 impl ApifyStorageBackend {
     /// Storages of the API and account `configuration` points to.
     pub fn new(configuration: Arc<Configuration>) -> Self {
-        let token = configuration.token.clone();
+        let token = configuration.client_token().map(str::to_owned);
         Self::with_token(configuration, token)
     }
 
@@ -190,7 +190,7 @@ impl ApifyStorageBackend {
         let max_retries = configuration.storage_client_options.max_retries.unwrap_or(STORAGE_MAX_RETRIES);
         let client = build_client(&configuration, token.as_deref(), rate_limits.clone(), Some(max_retries));
         // `publicBaseUrl` of the JS client: without the trailing slash, plus `/v2`.
-        let public_base_url = format!("{}/v2", configuration.api_public_base_url.trim_end_matches('/'));
+        let public_base_url = format!("{}/v2", configuration.client_public_base_url().trim_end_matches('/'));
         // The platform issues a new run token on migration, reboot and resurrection, so the run's
         // own token is identified by its user: an alias then keeps its storage.
         let run_user_id = if token == configuration.token { configuration.user_id.as_deref() } else { None };

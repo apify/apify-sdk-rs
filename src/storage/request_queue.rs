@@ -19,6 +19,7 @@ use crawlee::core::storage::backend::{
     BatchAddRequestsResult, ProcessedRequest, QueueOperationInfo, RequestQueueBackend, RequestQueueInfo,
     UnprocessedRequest,
 };
+use crawlee::core::storage::request_queue::read_fetched_request;
 use parking_lot::Mutex;
 
 use super::{DropHook, backend_error, date, extra_date, extra_u64, resource_extra, unsupported};
@@ -56,6 +57,42 @@ pub(super) async fn get_request_by_id(client: &RequestQueueClient, id: &str) -> 
         Some(request) => Ok(Some(from_api_request(request)?)),
         None => Ok(None),
     }
+}
+
+/// A request taken from the head, as loaded by [`load_fetched_request`].
+pub(super) enum LoadedRequest {
+    /// The queue does not have it (yet).
+    Missing,
+    /// Handled by another client in the meantime.
+    Handled,
+    Ready(Box<Request>),
+    /// It could not be read, so it is now marked as handled on the platform.
+    Unreadable {
+        was_already_handled: bool,
+    },
+}
+
+/// Loads a request taken from the head. One that cannot be read is logged and marked as handled,
+/// as JS's `RequestQueue.fetchNextRequest` does: nobody could ever process it.
+pub(super) async fn load_fetched_request(client: &RequestQueueClient, id: &str) -> StorageResult<LoadedRequest> {
+    let Some(stored) = client.get_request(id).await.map_err(backend_error)? else {
+        return Ok(LoadedRequest::Missing);
+    };
+    if is_handled(&stored) {
+        return Ok(LoadedRequest::Handled);
+    }
+    match read_fetched_request(serde_json::to_value(stored)?) {
+        Ok(request) => Ok(LoadedRequest::Ready(Box::new(request))),
+        Err(handled) => {
+            let handled: RequestQueueRequest = serde_json::from_value(handled)?;
+            let info = client.update_request(&handled, false).await.map_err(backend_error)?;
+            Ok(LoadedRequest::Unreadable { was_already_handled: info.was_already_handled })
+        }
+    }
+}
+
+fn is_handled(request: &RequestQueueRequest) -> bool {
+    request.extra.get("handledAt").is_some_and(|handled_at| !handled_at.is_null())
 }
 
 pub(super) async fn update_request(
@@ -205,16 +242,18 @@ async fn list_pending_page(
     let mut state = state.lock();
     let mut in_head: HashSet<String> = state.head.iter().cloned().collect();
     for request in page.items {
-        let Ok(request) = from_api_request(request) else { continue };
         let Some(id) = request.id.clone() else { continue };
-        if request.handled_at.is_some()
+        if is_handled(&request)
             || state.in_progress.contains(&id)
             || state.handled.contains(&id)
             || !in_head.insert(id.clone())
         {
             continue;
         }
-        state.cache(request);
+        // One that cannot be read is not cached: its fetch loads it again and marks it as handled.
+        if let Ok(request) = from_api_request(request) {
+            state.cache(request);
+        }
         state.head.push_back(id);
     }
     *cursor = page.next_cursor;
@@ -504,33 +543,35 @@ impl RequestQueueBackend for ApifySingleRequestQueue {
                 let cached = state.cached.get(&id).cloned();
                 (id, cached)
             };
-            // Only requests evicted from the cache are fetched.
-            let request = match cached {
-                Some(request) => Some(request),
-                None => {
-                    let guard = HandBack(Some(|| {
-                        let mut state = self.state.lock();
-                        state.in_progress.remove(&id);
-                        state.head.push_front(id.clone());
-                    }));
-                    let request = self.get_request_by_id(&id).await?;
-                    guard.disarm();
-                    request
+            if let Some(request) = cached.filter(|request| request.handled_at.is_none()) {
+                return Ok(Some(request));
+            }
+            // Only requests evicted from the cache, or that could not be read when listed.
+            let guard = HandBack(Some(|| {
+                let mut state = self.state.lock();
+                state.in_progress.remove(&id);
+                state.head.push_front(id.clone());
+            }));
+            let loaded = load_fetched_request(&self.client, &id).await?;
+            guard.disarm();
+            let was_already_handled = match loaded {
+                LoadedRequest::Ready(request) => return Ok(Some(*request)),
+                LoadedRequest::Missing => {
+                    self.state.lock().in_progress.remove(&id);
+                    continue;
                 }
+                LoadedRequest::Handled => None,
+                LoadedRequest::Unreadable { was_already_handled } => Some(was_already_handled),
             };
             let mut state = self.state.lock();
-            let Some(request) = request else {
-                state.in_progress.remove(&id);
-                continue;
-            };
-            if request.handled_at.is_some() {
-                // Handled elsewhere in the meantime.
-                state.in_progress.remove(&id);
-                state.handled.insert(id.clone());
-                state.cached.pop(&id);
-                continue;
+            state.in_progress.remove(&id);
+            state.handled.insert(id);
+            if let Some(was_already_handled) = was_already_handled {
+                if !was_already_handled {
+                    state.estimated_handled += 1;
+                }
+                return Ok(None);
             }
-            return Ok(Some(request));
         }
     }
 

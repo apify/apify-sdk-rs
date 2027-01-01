@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use apify::{ApifyStorageBackend, Configuration, SmartStorageBackend};
 use crawlee::core::RequestLoader as _;
+use crawlee::core::request::unique_key_to_request_id;
 use crawlee::core::storage::backend::StorageKind;
 use crawlee::{RequestManager, Services, StorageIdentifier};
 use serde_json::{Value, json};
@@ -627,6 +628,64 @@ async fn a_shared_request_that_fails_to_load_goes_back_to_the_head() {
     assert_eq!(api.count_calls(&format!("GET /v2/request-queues/{DEFAULT_QUEUE}/requests/")), 1);
     let request = queue.fetch_next_request().await.unwrap().unwrap();
     assert_eq!(request.url, "https://a.test/1");
+}
+
+/// A stored request that cannot be read is marked as handled with the error, and the fetch returns
+/// none, as `fetchNextRequest` of JS does: it would otherwise stay pending forever.
+async fn check_unreadable_request(api: &FakeApi, services: &Services) {
+    api.add_request_with(
+        DEFAULT_QUEUE,
+        "https://a.test/bad",
+        json!({ "userData": "not an object", "errorMessages": ["earlier"] }),
+    );
+    api.add_request(DEFAULT_QUEUE, "https://a.test/good");
+    let queue = services.open_request_queue(&StorageIdentifier::Default).await.unwrap();
+
+    assert!(queue.fetch_next_request().await.unwrap().is_none());
+    let stored = api.queue_request(DEFAULT_QUEUE, &unique_key_to_request_id("https://a.test/bad")).unwrap();
+    assert!(stored["handledAt"].is_string(), "{stored}");
+    assert_eq!(stored["userData"], "not an object", "the rest is kept");
+    let errors = stored["errorMessages"].as_array().unwrap();
+    assert_eq!((errors.len(), &errors[0]), (2, &json!("earlier")));
+    assert!(errors[1].as_str().unwrap().contains("invalid type"), "{stored}");
+    assert_eq!(check_readiness(&queue).await, (false, false), "the other request waits");
+
+    let mut good = queue.fetch_next_request().await.unwrap().unwrap();
+    assert_eq!(good.url, "https://a.test/good");
+    queue.mark_request_as_handled(&mut good).await.unwrap();
+    assert_eq!(check_readiness(&queue).await, (true, true));
+    assert_eq!(queue.get_info().await.unwrap().handled_request_count, 2);
+}
+
+#[tokio::test]
+async fn an_unreadable_request_is_marked_as_handled() {
+    let api = FakeApi::start().await;
+    check_unreadable_request(&api, &services(&api)).await;
+}
+
+#[tokio::test]
+async fn an_unreadable_shared_request_is_marked_as_handled() {
+    let api = FakeApi::start().await;
+    check_unreadable_request(&api, &shared_services(&api, "run-a")).await;
+}
+
+/// One handled already is skipped, without an update.
+#[tokio::test]
+async fn an_unreadable_request_handled_elsewhere_is_left_alone() {
+    let api = FakeApi::start().await;
+    let queue = shared_services(&api, "run-a").open_request_queue(&StorageIdentifier::Default).await.unwrap();
+    for url in ["https://a.test/1", "https://a.test/2"] {
+        api.add_request(DEFAULT_QUEUE, url);
+    }
+    // Lists both, then the second is handled by another client.
+    queue.fetch_next_request().await.unwrap().unwrap();
+    api.add_request_with(
+        DEFAULT_QUEUE,
+        "https://a.test/2",
+        json!({ "userData": 1, "handledAt": "2026-01-01T00:00:00.000Z" }),
+    );
+    assert!(queue.fetch_next_request().await.unwrap().is_none());
+    assert_eq!(api.count_calls(&format!("PUT /v2/request-queues/{DEFAULT_QUEUE}/requests/")), 0);
 }
 
 #[tokio::test]

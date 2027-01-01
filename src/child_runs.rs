@@ -30,6 +30,7 @@ use tokio::time::Instant;
 pub const CHILD_RUNS_KVS_KEY: &str = "APIFY_ACTOR_CHILD_RUNS";
 const RUN_KEY_PREFIX: &str = "run:";
 const NAME_KEY_PREFIX: &str = "name:";
+const IMPLICIT_KEY_PREFIX: &str = "implicit:";
 
 const ACTIVE_STATUSES: [&str; 4] = ["READY", "RUNNING", "ABORTING", "TIMING-OUT"];
 const ABORTED_STATUSES: [&str; 2] = ["ABORTING", "ABORTED"];
@@ -110,6 +111,8 @@ pub(crate) struct TrackingOptions {
     pub track_child_runs: bool,
     pub disable_excessive_child_run_warning: bool,
     pub max_concurrent_child_runs: Option<usize>,
+    /// Of the configuration.
+    pub auto_memoize_child_runs: bool,
 }
 
 impl TrackingOptions {
@@ -123,6 +126,11 @@ impl TrackingOptions {
                             `track_child_runs: false`."
                     .to_owned());
             }
+        }
+        if self.auto_memoize_child_runs && !self.track_child_runs {
+            return Err("`auto_memoize_child_runs` requires child run tracking, which is turned off with \
+                        `track_child_runs: false`."
+                .to_owned());
         }
         Ok(())
     }
@@ -196,23 +204,31 @@ fn without_null_fields(value: &Value) -> Value {
 
 /// Hashes the Actor or task, the input, and the `build`, `force_permission_level` and `webhooks`
 /// options, as the API client sends them (`checksumRequest` in JS). An input that is not sent as
-/// JSON, under a content type other than JSON, is left out.
-fn checksum_request(request: &ChildRunRequest<'_>, run_name: &str) -> String {
+/// JSON, under a content type other than JSON, is left out, or is an error without a `run_name`: an
+/// implicit one would map calls with different inputs to one run.
+fn checksum_request(request: &ChildRunRequest<'_>, run_name: Option<&str>) -> ApifyClientResult<String> {
     use sha2::Digest;
 
     let mut checked = Map::new();
     checked.insert("id".to_owned(), Value::from(request.id));
     checked.insert("type".to_owned(), Value::from(request.kind));
-    let is_json =
-        request.content_type.is_none_or(|content_type| content_type.to_lowercase().contains("application/json"));
-    match &request.input {
-        Some(_) if !is_json => tracing::warn!(
-            "The input of child run \"{run_name}\" is not JSON, so it could not be checked against the recorded run."
-        ),
-        Some(input) if !input.is_null() => {
-            checked.insert("input".to_owned(), input.clone());
+    if let Some(input) = request.input.as_ref().filter(|input| !input.is_null()) {
+        let other_type = request.content_type.filter(|name| !name.to_lowercase().contains("application/json"));
+        match (other_type, run_name) {
+            (None, _) => {
+                checked.insert("input".to_owned(), input.clone());
+            }
+            (Some(other_type), Some(run_name)) => tracing::warn!(
+                "The input of child run \"{run_name}\" is not JSON (the content type of the input is \
+                 \"{other_type}\"), so it could not be checked against the recorded run."
+            ),
+            (Some(other_type), None) => {
+                return Err(invalid(format!(
+                    "An implicit run name needs a JSON input, but the content type of the input is \"{other_type}\". \
+                     Pass a `run_name`, or turn `auto_memoize_child_runs` off."
+                )));
+            }
         }
-        _ => {}
     }
     let mut options = Map::new();
     if let Some(build) = request.build {
@@ -229,7 +245,7 @@ fn checksum_request(request: &ChildRunRequest<'_>, run_name: &str) -> String {
     }
     let mut canonical = String::new();
     canonical_json(&Value::Object(checked), &mut canonical);
-    sha2::Sha256::digest(canonical.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+    Ok(sha2::Sha256::digest(canonical.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn status(run: &ActorRun) -> &str {
@@ -257,6 +273,7 @@ pub(crate) struct ChildRunTracker {
     warn_on_excessive_runs: AtomicBool,
     warned_excessive_runs: AtomicBool,
     max_concurrent_runs: Mutex<Option<usize>>,
+    auto_memoize: AtomicBool,
 
     registry: Mutex<Registry>,
     /// Whether the registry was loaded; held while it is loaded, so that it is loaded once.
@@ -336,6 +353,7 @@ impl ChildRunTracker {
             warn_on_excessive_runs: AtomicBool::new(true),
             warned_excessive_runs: AtomicBool::new(false),
             max_concurrent_runs: Mutex::new(None),
+            auto_memoize: AtomicBool::new(false),
             registry: Mutex::default(),
             loaded: tokio::sync::Mutex::new(false),
             version: AtomicU64::new(0),
@@ -363,12 +381,19 @@ impl ChildRunTracker {
         *self.enabled.lock() = Some(options.track_child_runs);
         self.warn_on_excessive_runs.store(!options.disable_excessive_child_run_warning, Ordering::Release);
         *self.max_concurrent_runs.lock() = options.max_concurrent_child_runs;
+        self.auto_memoize.store(options.auto_memoize_child_runs, Ordering::Release);
         Ok(())
+    }
+
+    /// Whether the starts without a run name get an implicit one.
+    pub(crate) fn names_runs(&self) -> bool {
+        self.auto_memoize.load(Ordering::Acquire)
     }
 
     /// Starts a child run with `start`, and records it before returning it. Waits for a slot
     /// first, if the concurrency limit is set. With `run_name`, returns the run recorded under the
-    /// name instead, if there is one. `client` is the client `start` uses, `None` for the default
+    /// name instead, if there is one. With `auto_memoize_child_runs`, a call without `run_name` uses
+    /// the checksum of its request as an implicit one. `client` is the client `start` uses, `None` for the default
     /// one. `abort_with_parent` left out is `false` for a new run, and keeps the recorded value of a
     /// returned one.
     pub(crate) async fn start_child_run<F, Fut>(
@@ -404,12 +429,17 @@ impl ChildRunTracker {
             return start().await;
         }
         self.load().await?;
-        let Some(run_name) = run_name else {
+        if run_name.is_none() && !self.names_runs() {
             return self.start_and_record(client, abort_with_parent.unwrap_or(false), start, None).await;
-        };
+        }
 
-        let key = format!("{NAME_KEY_PREFIX}{run_name}");
-        let checksum = checksum_request(request, run_name);
+        let checksum = checksum_request(request, run_name)?;
+        let (prefix, run_name) = match run_name {
+            Some(run_name) => (NAME_KEY_PREFIX, run_name.to_owned()),
+            // In the format of an explicit one, which allows 63 characters.
+            None => (IMPLICIT_KEY_PREFIX, checksum[..63].to_owned()),
+        };
+        let key = format!("{prefix}{run_name}");
         let _name_lock = self.lock_name(&key).await;
         let Some(recorded) = self.registry.lock().runs.get(&key).cloned() else {
             let named = Some((key, checksum));
@@ -907,6 +937,7 @@ mod tests {
         track_child_runs: true,
         disable_excessive_child_run_warning: false,
         max_concurrent_child_runs: None,
+        auto_memoize_child_runs: false,
     };
 
     /// A tracker whose API refuses connections.
@@ -1000,6 +1031,8 @@ mod tests {
         assert!(tracker.configure(zero).unwrap_err().contains("positive integer"));
         let untracked = TrackingOptions { track_child_runs: false, max_concurrent_child_runs: Some(1), ..TRACKING };
         assert!(tracker.configure(untracked).unwrap_err().contains("requires child run tracking"));
+        let untracked = TrackingOptions { track_child_runs: false, auto_memoize_child_runs: true, ..TRACKING };
+        assert!(tracker.configure(untracked).unwrap_err().contains("`auto_memoize_child_runs` requires child run"));
     }
 
     #[tokio::test]
@@ -1182,9 +1215,15 @@ mod tests {
             content_type: Some("application/json; charset=utf-8"),
             ..REQUEST
         };
-        assert_eq!(checksum_request(&request, "n"), "84e58c277a8f1559771410f8f011c3d74485d3b8945b97bc0cb9cf0d3d2450db");
+        assert_eq!(
+            checksum_request(&request, Some("n")).unwrap(),
+            "84e58c277a8f1559771410f8f011c3d74485d3b8945b97bc0cb9cf0d3d2450db"
+        );
         let task = ChildRunRequest { kind: "task", input: Some(Value::Null), webhooks: Some(&[]), ..REQUEST };
-        assert_eq!(checksum_request(&task, "n"), "3c34f2fcbb528d242ca21c586f70d94591b4e0cb05a16e95378cd3eec33d8ade");
+        assert_eq!(
+            checksum_request(&task, Some("n")).unwrap(),
+            "3c34f2fcbb528d242ca21c586f70d94591b4e0cb05a16e95378cd3eec33d8ade"
+        );
         let not_json = ChildRunRequest {
             kind: "task",
             input: Some(serde_json::json!("<a/>")),
@@ -1192,8 +1231,8 @@ mod tests {
             ..REQUEST
         };
         assert_eq!(
-            checksum_request(&not_json, "n"),
-            checksum_request(&task, "n"),
+            checksum_request(&not_json, Some("n")).unwrap(),
+            checksum_request(&task, Some("n")).unwrap(),
             "an input that is not JSON is not checked"
         );
     }
@@ -1274,7 +1313,7 @@ mod tests {
         let runs = Arc::new(Mutex::new(HashMap::new()));
         let tracker = tracker_with(client_of_runs(runs.clone()).await, TRACKING);
         let store = tracker.services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
-        let checksum = checksum_request(&REQUEST, "n");
+        let checksum = checksum_request(&REQUEST, Some("n")).unwrap();
         let earlier = serde_json::json!({
             "runs": { "name:n": { "runId": "gone", "status": "RUNNING", "abortWithParent": true, "checksum": checksum } }
         });
@@ -1286,6 +1325,59 @@ mod tests {
         assert!(started.elapsed() >= NOT_FOUND_RETRY_INTERVAL * NOT_FOUND_RETRIES as u32, "fetched again first");
         let record = &stored(&tracker).await["runs"]["name:n"];
         assert_eq!((record["runId"].as_str(), record["abortWithParent"].as_bool()), (Some("new"), Some(false)));
+    }
+
+    #[tokio::test]
+    async fn identical_calls_without_a_run_name_are_memoized_when_turned_on() {
+        let finished = ["a", "b", "c", "d"].map(|id| (id.to_owned(), "SUCCEEDED".to_owned()));
+        let client = client_of_runs(Arc::new(Mutex::new(HashMap::from(finished)))).await;
+        let memoizing = TrackingOptions { auto_memoize_child_runs: true, ..TRACKING };
+        let tracker = tracker_with(client.clone(), memoizing);
+        let ids = Mutex::new(vec!["d", "c", "b", "a"]);
+        let start = || async {
+            tokio::task::yield_now().await;
+            Ok(run(ids.lock().pop().unwrap()))
+        };
+        let with_input = |input: Value| ChildRunRequest { id: "some-act-id", input: Some(input), ..REQUEST };
+        let request = with_input(serde_json::json!({ "foo": "bar" }));
+
+        let (first, second) = tokio::join!(
+            tracker.start_child_run(None, None, None, &request, start),
+            tracker.start_child_run(None, None, None, &request, start)
+        );
+        assert_eq!((first.unwrap().id.as_str(), second.unwrap().id.as_str()), ("a", "a"), "concurrent calls too");
+        let named = tracker.start_child_run(None, None, Some("second"), &request, start).await.unwrap();
+        assert_eq!(named.id, "b");
+        let other = with_input(serde_json::json!({ "foo": "baz" }));
+        assert_eq!(tracker.start_child_run(None, None, None, &other, start).await.unwrap().id, "c");
+
+        // The checksum of `{"id":"some-act-id","input":{"foo":"bar"},"type":"actor"}`, as in JS.
+        let checksum = checksum_request(&request, None).unwrap();
+        assert_eq!(checksum, "881d62b5632df1c5fede966825f6d09b0ec656273df7777e18e2b36f86780f51");
+        let record = &stored(&tracker).await["runs"][format!("implicit:{}", &checksum[..63])];
+        assert_eq!((record["runId"].as_str(), record["checksum"].as_str()), (Some("a"), Some(checksum.as_str())));
+        let names: Vec<_> = tracker.run_clients().await.unwrap().into_iter().map(|run| run.run_name).collect();
+        assert_eq!(names, [None, Some("second".to_owned()), None], "implicit names are not reported");
+
+        // A later process finds the run, too.
+        let later = ChildRunTracker::new(tracker.services.clone(), client);
+        later.configure(memoizing).unwrap();
+        assert_eq!(later.start_child_run(None, None, None, &request, start).await.unwrap().id, "a");
+
+        // An input that is not JSON cannot be told apart from others; no input at all can.
+        let not_json = ChildRunRequest { content_type: Some("text/plain"), ..with_input(Value::from("foo")) };
+        let error = tracker.start_child_run(None, None, None, &not_json, start).await.unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "An implicit run name needs a JSON input, but the content type of the input is \"text/plain\". Pass a \
+                 `run_name`, or turn `auto_memoize_child_runs` off."
+            ),
+            "{error}"
+        );
+        let no_input = ChildRunRequest { content_type: Some("text/plain"), ..REQUEST };
+        for _ in 0..2 {
+            assert_eq!(tracker.start_child_run(None, None, None, &no_input, start).await.unwrap().id, "d");
+        }
     }
 
     #[tokio::test]

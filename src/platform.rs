@@ -83,6 +83,9 @@ pub struct CallOptions {
     /// Reusing the name for a different Actor, task, input, `build`, `force_permission_level` or
     /// `webhooks` fails. An input under a `content_type` other than JSON is not checked, and a
     /// warning is logged. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
+    ///
+    /// With [`Configuration::auto_memoize_child_runs`](crate::Configuration::auto_memoize_child_runs),
+    /// a call without a run name gets an implicit one.
     pub run_name: Option<String>,
     /// Wait for memory and Actor jobs on the account, as `apify-orchestrator` does, instead of
     /// failing when the platform refuses the start for lack of them. The starts with this option
@@ -138,6 +141,9 @@ pub struct StartOptions {
     /// Reusing the name for a different Actor, task, input, `build`, `force_permission_level` or
     /// `webhooks` fails. An input under a `content_type` other than JSON is not checked, and a
     /// warning is logged. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
+    ///
+    /// With [`Configuration::auto_memoize_child_runs`](crate::Configuration::auto_memoize_child_runs),
+    /// a call without a run name gets an implicit one.
     pub run_name: Option<String>,
     /// Wait for memory and Actor jobs on the account, as `apify-orchestrator` does, instead of
     /// failing when the platform refuses the start for lack of them. The starts with this option
@@ -194,6 +200,9 @@ pub struct CallTaskOptions {
     /// Reusing the name for a different Actor, task, input, `build`, `force_permission_level` or
     /// `webhooks` fails. An input under a `content_type` other than JSON is not checked, and a
     /// warning is logged. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
+    ///
+    /// With [`Configuration::auto_memoize_child_runs`](crate::Configuration::auto_memoize_child_runs),
+    /// a call without a run name gets an implicit one.
     pub run_name: Option<String>,
     /// Wait for memory and Actor jobs on the account, as `apify-orchestrator` does, instead of
     /// failing when the platform refuses the start for lack of them. The starts with this option
@@ -245,6 +254,9 @@ pub struct StartTaskOptions {
     /// Reusing the name for a different Actor, task, input, `build`, `force_permission_level` or
     /// `webhooks` fails. An input under a `content_type` other than JSON is not checked, and a
     /// warning is logged. Needs [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
+    ///
+    /// With [`Configuration::auto_memoize_child_runs`](crate::Configuration::auto_memoize_child_runs),
+    /// a call without a run name gets an implicit one.
     pub run_name: Option<String>,
     /// Wait for memory and Actor jobs on the account, as `apify-orchestrator` does, instead of
     /// failing when the platform refuses the start for lack of them. The starts with this option
@@ -442,8 +454,7 @@ impl Actor {
         start
     }
 
-    /// Starts an Actor or a task (`kind`) and records its run.
-    /// Starts a run. `request_timeout` replaces the client's timeout of the start request.
+    /// Starts an Actor or a task (`kind`) and records its run. `request_timeout` replaces the client's timeout of the start request.
     async fn start_run<T: Serialize>(
         kind: &'static str,
         id: &str,
@@ -454,9 +465,11 @@ impl Actor {
         let custom_client = options.token.as_deref().map(Self::new_client);
         let client = custom_client.as_ref().unwrap_or(Self::client());
         let start = Self::start_options(options);
+        let tracker = Self::child_run_tracker();
         // The input is checked against the run recorded under the run name, as it is sent.
-        let checked_input = match (&options.run_name, input) {
-            (Some(_), Some(input)) => {
+        let has_run_name = options.run_name.is_some() || tracker.names_runs();
+        let checked_input = match input {
+            Some(input) if has_run_name => {
                 Some(serde_json::to_value(input).map_err(|err| ApifyClientError::InvalidArgument(err.to_string()))?)
             }
             _ => None,
@@ -488,7 +501,6 @@ impl Actor {
             }
         };
         let run_name = options.run_name.as_deref();
-        let tracker = Self::child_run_tracker();
         tracker.start_child_run(custom_client.as_ref(), options.abort_with_parent, run_name, &request, start_new).await
     }
 

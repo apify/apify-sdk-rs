@@ -238,6 +238,33 @@ async fn every_child_run_is_recorded_listed_after_a_restart_and_aborted_with_the
     assert_eq!(aborts, ["/v2/actor-runs/child-3/abort", "/v2/actor-runs/child-6/abort"]);
 }
 
+/// apify-sdk-js#961: identical calls return one run with `APIFY_AUTO_MEMOIZE_CHILD_RUNS`.
+#[tokio::test]
+async fn identical_child_runs_are_started_once_when_memoized() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut vars = platform_env(&api, None);
+    vars.push(("APIFY_AUTO_MEMOIZE_CHILD_RUNS", "1".to_owned()));
+    let output = run_child("memoized-child-runs", &vars, dir.path()).await;
+    assert_exit(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("RUNS child-1 child-1 child-2 child-3"), "{stdout}");
+    let starts: Vec<String> = api.platform_calls().into_iter().map(|(path, _, _)| path).collect();
+    assert_eq!(starts, ["/v2/actors/user~a/runs", "/v2/actors/user~a/runs", "/v2/actor-tasks/user~a/runs"]);
+}
+
+/// apify-sdk-js#967: the platform may announce an abort before the Actor listens for it.
+#[tokio::test]
+async fn an_aborting_event_is_replayed_to_later_listeners() {
+    let api = FakeApi::start().await;
+    let events = common::serve_events(Duration::ZERO, vec![json!({ "name": "aborting", "data": null })]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("late-listener", &platform_env(&api, Some(events)), dir.path()).await;
+    assert_exit(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("FIRST aborting") && stdout.contains("REPLAYED aborting"), "{stdout}");
+}
+
 /// An empty state key is the default one, and a state can live in another store (x08).
 #[tokio::test]
 async fn states_default_their_key_and_can_live_in_a_named_store() {
@@ -1269,6 +1296,44 @@ fn run_scenario(scenario: String) {
                     // The token of a run to abort later is not stored.
                     assert!(Actor::start("user/c", None::<&Value>, options(true, Some("other"))).await.is_err());
                     tokio::time::sleep(Duration::from_secs(60)).await;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+            "memoized-child-runs" => {
+                let untracked = apify::InitOptions { track_child_runs: false, ..Default::default() };
+                let refused = Actor::init(untracked).await.unwrap_err().to_string();
+                assert!(refused.contains("`auto_memoize_child_runs` requires child run tracking"), "{refused}");
+                Actor::main(|| async move {
+                    let input = json!({ "foo": "bar" });
+                    let start = |run_name: Option<&str>| apify::StartOptions {
+                        run_name: run_name.map(str::to_owned),
+                        ..apify::StartOptions::default()
+                    };
+                    let first = Actor::start("user/a", Some(&input), start(None)).await?;
+                    let again = Actor::start("user/a", Some(&input), start(None)).await?;
+                    let named = Actor::start("user/a", Some(&input), start(Some("second"))).await?;
+                    let task = Actor::start_task("user/a", Some(&input), Default::default()).await?;
+                    println!("RUNS {} {} {} {}", first.id, again.id, named.id, task.id);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+            "late-listener" => {
+                let options = apify::InitOptions { graceful_shutdown: false, ..Default::default() };
+                Actor::main_with(options, apify::ExitOptions::default(), || async move {
+                    use crawlee::core::EventKind;
+                    for name in ["FIRST", "REPLAYED"] {
+                        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+                        Actor::events().on(EventKind::Aborting, move |_| {
+                            let _ = sender.send(());
+                            async {}
+                        });
+                        tokio::time::timeout(Duration::from_secs(10), receiver.recv()).await?;
+                        println!("{name} aborting");
+                    }
                     Ok(())
                 })
                 .await

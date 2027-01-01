@@ -79,8 +79,9 @@ These differences exist to make runs cheaper or faster.
   first.
 - **The default storages and some records are read ahead during `init`.** On the platform,
   `init` starts reading the metadata of the default dataset and key-value store (which opening
-  them reads), the input record, the tracked child runs and the records of
-  `InitOptions::prefetch_records` in the background, and the first read of each takes what was
+  them reads), the input record, the tracked child runs, the record of which crawler owns which
+  storage (`CRAWLEE_PERSISTENCE_OWNERS`) and the records of `InitOptions::prefetch_records` in the
+  background, and the first read of each takes what was
   read. The records other than the input are read after one listing of the store's keys, and
   only when listed: the first read of one that is not is `None` without an API call (each is
   read when the store cannot be listed or holds over 1,000 keys, one page of the listing). What is written through the
@@ -194,6 +195,10 @@ These follow from Rust's types, or keep the API idiomatic where JS's shape would
   functions with zod (`ow` before), and warns when the installed crawlee version differs from
   its own. Here the types reject what JS's validation would, and Cargo resolves one crawlee-rs
   version, re-exported as `apify::crawlee`.
+- **Inputs of child runs are JSON.** `Actor::start`, `call` and the others for tasks serialize the
+  input as JSON, a string too, so `run_name` and `APIFY_AUTO_MEMOIZE_CHILD_RUNS` check it unless
+  its `content_type` is another one. In JS, a string or a buffer without a content type, and a
+  stream, are sent as they are and do not count as JSON either.
 - **No browser variables.** `APIFY_HEADLESS`, `APIFY_XVFB` and the other browser settings are not
   read until crawlee-rs has browser crawlers (their names are in `env_vars`).
 - **The proxy API is crawlee-rs's.** Proxy infos are crawlee-rs `ProxyInfo`s, and custom URL

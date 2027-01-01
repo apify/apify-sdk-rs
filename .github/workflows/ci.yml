@@ -54,7 +54,7 @@ jobs:
   conformance:
     runs-on: ubuntu-latest
     env:
-      APIFY_SDK_JS_REV: 1d7b68690e32d8456ac681b08ae6230235f72bee
+      APIFY_SDK_JS_REV: 55382e5c967571b7c54612775dca08a6ff13d9f7
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

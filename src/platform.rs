@@ -11,7 +11,7 @@ use apify_client::{
 };
 use chrono::Utc;
 use crawlee::StorageIdentifier;
-use crawlee::core::{AutoSavedValue, StorageResult};
+use crawlee::core::{AutoSavedValue, StorageError, StorageResult};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -627,6 +627,9 @@ impl Actor {
     /// Replaces this run's Actor with `target_actor_id`, keeping the run (and its storages). The
     /// input is sent as JSON. On the platform the process is then stopped; this waits for it.
     /// Does nothing off the platform.
+    ///
+    /// First, it stores the buffered items and the requests of the default queue still in memory,
+    /// which the target Actor goes on with, and fails if the requests cannot be stored.
     pub async fn metamorph<T: Serialize>(
         target_actor_id: &str,
         input: Option<&T>,
@@ -660,6 +663,14 @@ impl Actor {
         let run_id = Self::run_id()?;
         // The target Actor would not know about a child run whose start is not recorded yet.
         Self::child_run_tracker().wait_for_starts_in_flight().await;
+        // Nor about the items and requests still in memory.
+        Self::store_held_in_memory().await.map_err(|err| match err {
+            StorageError::Backend(err) => match err.downcast::<ApifyClientError>() {
+                Ok(err) => *err,
+                Err(err) => ApifyClientError::Http(err.to_string()),
+            },
+            err => ApifyClientError::Http(err.to_string()),
+        })?;
         let content_type = options.content_type.unwrap_or_else(|| default_content_type.to_owned());
         let metamorph = apify_client::RunMetamorphOptions { build: options.build, content_type: Some(content_type) };
         let run = Self::client().run(run_id);

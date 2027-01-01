@@ -955,6 +955,16 @@ impl Actor {
         Self::reboot_with(RebootOptions::default()).await
     }
 
+    /// Stores what the SDK holds in memory for the run: the buffered items and the default request
+    /// queue. For what ends this process but not the run, whose storages go on being used.
+    pub(crate) async fn store_held_in_memory() -> crawlee::core::StorageResult<()> {
+        state().push_buffer.flush().await;
+        match &state().platform_storage {
+            Some(platform_storage) => platform_storage.spill_request_queue().await,
+            None => Ok(()),
+        }
+    }
+
     /// Reboots the run on the platform (a new container, same run). Does nothing off the platform.
     ///
     /// First, it emits `PersistState` (with `is_migrating: true`) and `Migrating`, and waits for
@@ -988,6 +998,10 @@ impl Actor {
                 "Pre-reboot event listeners did not finish within {} seconds, proceeding with the reboot",
                 crate::js::number::js_number_to_string(options.timeout.as_secs_f64())
             );
+        }
+        // The items buffered since: by the requests that finished while the listeners ran.
+        if tokio::time::timeout(options.timeout, state().push_buffer.flush()).await.is_err() {
+            tracing::warn!("The buffered items were not stored in time, proceeding with the reboot");
         }
 
         let result = async {
@@ -1105,8 +1119,11 @@ impl Actor {
     /// once ([`BufferedPush::charge_result`]); await the [`BufferedPush`] to know whether the items
     /// were stored. Items the dataset's schema rejects come back in
     /// [`PushResult::invalid_items`](crate::PushResult), uncharged, and the others are stored.
-    /// Buffered items are stored on every `PersistState`
-    /// event and when the Actor exits; not awaiting the push risks losing them on a crash.
+    /// Buffered items are stored on every `PersistState` event, before a reboot or a metamorph, and
+    /// when the Actor exits; not awaiting the push risks losing them on a crash.
+    ///
+    /// They are not part of the storage transaction of a request handler: items pushed by a handler
+    /// that then fails are stored (and charged) all the same, and again by its retry.
     pub fn push_data_buffered<T: serde::Serialize + ?Sized>(data: &T) -> Result<BufferedPush, ChargingError> {
         Self::push_data_buffered_with(data, &PushOptions::default())
     }
@@ -1145,10 +1162,23 @@ impl Actor {
     /// [`PushResult::invalid_items`](crate::PushResult), repaired or dropped. The other items are
     /// stored and charged. [`push_data`](Self::push_data) fails then, as in JS, with none of the
     /// items stored.
+    ///
+    /// In a request handler (a storage transaction), the items are stored and charged when the
+    /// handler succeeds, so this does what [`push_data`](Self::push_data) does: nothing is charged
+    /// yet, and items the schema rejects fail the request. Call it in
+    /// `crawlee::core::with_direct_storage_access` to store them at once.
     pub async fn push_data_with<T: serde::Serialize + ?Sized>(
         data: &T,
         options: &PushOptions,
     ) -> Result<PushResult, PushError> {
+        if options.charge_events.is_empty() && crawlee::core::active_storage_transaction().is_some() {
+            let pushed = Self::push_items_in_transaction(data).await;
+            let charge = pushed.map_err(|err| match err {
+                ChargingError::Storage(err) => PushError::Failed(Arc::new(err)),
+                err => PushError::Charge(Arc::new(err)),
+            })?;
+            return Ok(PushResult { charge, invalid_items: Vec::new() });
+        }
         let (items, events, is_default_dataset, charge) =
             Self::reserve_push(data, options).map_err(|err| PushError::Charge(Arc::new(err)))?;
         if items.is_empty() {
@@ -1241,6 +1271,9 @@ impl Actor {
         data: &T,
         events: &[&str],
     ) -> Result<ChargeResult, ChargingError> {
+        if events.is_empty() && crawlee::core::active_storage_transaction().is_some() {
+            return Self::push_items_in_transaction(data).await;
+        }
         // Opened first, so that a failure to open it leaves no charges reserved.
         let dataset = state().services.open_dataset(&StorageIdentifier::Default).await?;
         let options = PushOptions {
@@ -1269,6 +1302,20 @@ impl Actor {
         }
         charging.send_item_charges(events, is_default_dataset, stored).await?;
         Ok(charge)
+    }
+
+    /// Adds items to the storage transaction of the task (a request handler's). Nothing is reserved:
+    /// the dataset charges the items it stores when the transaction commits, and none when it is
+    /// rolled back.
+    async fn push_items_in_transaction<T: serde::Serialize + ?Sized>(data: &T) -> Result<ChargeResult, ChargingError> {
+        state().services.open_dataset(&StorageIdentifier::Default).await?.push_data(data).await?;
+        let charging = &state().charging;
+        Ok(ChargeResult {
+            event_charge_limit_reached: charging.is_pay_per_event()
+                && charging.is_event_charge_limit_reached(DEFAULT_DATASET_ITEM_EVENT),
+            charged_count: 0,
+            chargeable_within_limit: charging.chargeable_within_limit(),
+        })
     }
 
     /// A value of the default key-value store.

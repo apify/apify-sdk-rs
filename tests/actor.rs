@@ -483,6 +483,48 @@ async fn a_migrating_run_commits_its_queue_before_it_reboots() {
     assert!(committed < reboot, "{calls:?}");
 }
 
+/// The target Actor of a metamorph goes on with the storages of the run: what the SDK holds in
+/// memory has to be there before.
+#[tokio::test]
+async fn a_metamorph_stores_the_queue_and_the_buffered_items_first() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    assert_exit(&run_child("metamorph-in-memory", &platform_env(&api, None), dir.path()).await, 0);
+
+    assert_eq!(platform_queue(&api, &QUEUE_URLS), [Some(false), Some(false), Some(false)]);
+    assert_eq!(api.dataset_items(DEFAULT_DATASET), [json!({ "n": 1 })]);
+    let calls = api.calls();
+    let position = |suffix: &str| calls.iter().rposition(|call| call.ends_with(suffix)).unwrap();
+    let metamorph = position("/v2/actor-runs/run-1/metamorph");
+    assert!(position("/requests/batch") < metamorph, "{calls:?}");
+    assert!(position("/items") < metamorph, "{calls:?}");
+}
+
+/// The target Actor would miss the requests, so the metamorph fails instead.
+#[tokio::test]
+async fn a_metamorph_fails_when_the_queue_cannot_be_stored() {
+    use axum::http::StatusCode;
+    let api = FakeApi::start().await;
+    api.fail_next("POST /v2/request-queues/default-queue/requests/batch", 1, StatusCode::FORBIDDEN);
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_child("metamorph-in-memory", &platform_env(&api, None), dir.path()).await;
+    assert_exit(&output, 91);
+    assert_eq!(api.count_calls("POST /v2/actor-runs/run-1/metamorph"), 0);
+}
+
+/// Items pushed by a request that finishes while the reboot waits for the crawlers are stored too.
+#[tokio::test]
+async fn a_reboot_stores_the_items_buffered_while_its_listeners_run() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    assert_exit(&run_child("reboot-buffered", &platform_env(&api, None), dir.path()).await, 0);
+
+    let calls = api.calls();
+    let stored = calls.iter().position(|call| call.ends_with("/items")).expect("stored");
+    let reboot = calls.iter().position(|call| call.ends_with("/reboot")).expect("rebooted");
+    assert!(stored < reboot, "{calls:?}");
+}
+
 #[tokio::test]
 async fn a_resumed_run_whose_queue_holds_requests_uses_the_platform_queue() {
     let api = FakeApi::start().await;
@@ -836,6 +878,25 @@ async fn items_pushed_by_a_crawler_or_to_an_opened_default_dataset_are_charged()
     assert_exit(&run_child("ppe-datasets", &vars, dir.path()).await, 0);
 
     assert_eq!(api.dataset_items(DEFAULT_DATASET).len(), 5);
+}
+
+/// The default dataset item event is charged when the transaction of a request handler commits
+/// (the "storage transactions" tests of `charging.test.ts` in JS): once per stored item, and not at
+/// all for a request that is rolled back and retried.
+#[tokio::test]
+async fn items_pushed_in_a_storage_transaction_are_charged_once_when_it_commits() {
+    let api = FakeApi::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let pricing = json!({ "pricingModel": "PAY_PER_EVENT", "pricingPerEvent": { "actorChargeEvents": {
+        "apify-default-dataset-item": { "eventTitle": "Item", "eventPriceUsd": 0.5 },
+    }}});
+    let mut vars = platform_env(&api, None);
+    vars.push(("APIFY_ACTOR_PRICING_INFO", pricing.to_string()));
+    vars.push(("APIFY_CHARGED_ACTOR_EVENT_COUNTS", "{}".to_owned()));
+    vars.push(("ACTOR_MAX_TOTAL_CHARGE_USD", "5".to_owned()));
+    assert_exit(&run_child("ppe-transactions", &vars, dir.path()).await, 0);
+
+    assert_eq!(api.dataset_items(DEFAULT_DATASET).len(), 10, "as many as the budget allows");
 }
 
 /// The client retries a 5xx 8 times over about two minutes, so the failures are 4xx, given up on
@@ -1600,6 +1661,83 @@ fn run_scenario(scenario: String) {
                         matches!(result, Err(apify::charging::ChargingError::Storage(StorageError::NotFound(_)))),
                         "{result:?}"
                     );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+            "ppe-transactions" => {
+                Actor::main(|| async move {
+                    use crawlee::core::{StorageTransaction, with_storage_transaction};
+                    let charged = || Actor::charging_manager().charged_event_count("apify-default-dataset-item").unwrap();
+                    let in_transaction = with_storage_transaction(
+                        |_| async {
+                            let pushed = Actor::push_data(&[json!({ "n": 1 }), json!({ "n": 2 })]).await?;
+                            assert_eq!(pushed.charged_count, 0);
+                            assert!(!pushed.event_charge_limit_reached);
+                            let pushed = Actor::push_data_with(&json!({ "n": 3 }), &Default::default()).await?;
+                            assert_eq!(pushed.charge.charged_count, 0);
+                            Ok(Actor::charging_manager().charged_event_count("apify-default-dataset-item").unwrap())
+                        },
+                        Default::default(),
+                    );
+                    assert_eq!(in_transaction.await?, 0);
+                    assert_eq!(charged(), 3);
+
+                    let transaction = Arc::new(StorageTransaction::new());
+                    transaction.run(Actor::push_data(&[json!({ "n": 4 }), json!({ "n": 5 })])).await?;
+                    transaction.rollback();
+                    assert_eq!(charged(), 3);
+
+                    // Each request fails once. With these, as many items as the budget allows.
+                    let crawler = crawlee::BasicCrawler::builder()
+                        .max_request_retries(1)
+                        .request_handler(|ctx: crawlee::BasicContext| async move {
+                            Actor::push_data(&json!({ "url": ctx.request().url })).await?;
+                            anyhow::ensure!(ctx.request().retry_count > 0, "the first attempt fails");
+                            Ok(())
+                        })
+                        .build()?;
+                    crawler.run((0..7).map(|n| format!("https://a.dev/{n}")).collect::<Vec<_>>()).await?;
+                    assert_eq!(charged(), 10);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+            "metamorph-in-memory" => {
+                // All buffered.
+                let init = apify::InitOptions { unbuffered_first_pushes: 0, ..Default::default() };
+                Actor::main_with(init, apify::ExitOptions::default(), || async move {
+                    let queue =
+                        Actor::open_request_queue(&crawlee::StorageIdentifier::Default, Default::default()).await?;
+                    let urls: [&str; 3] = ["https://a.test/1", "https://a.test/2", "https://a.test/3"];
+                    queue.add_requests(urls.iter().map(|&url| url.into()).collect(), false).await?;
+                    drop(Actor::push_data_buffered(&json!({ "n": 1 }))?);
+                    let options =
+                        apify::MetamorphOptions { after_sleep: Some(Duration::ZERO), ..Default::default() };
+                    Actor::metamorph("apify/other", None::<&Value>, options).await?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+            "reboot-buffered" => {
+                use crawlee::core::EventKind;
+                // All buffered, for longer than the reboot takes.
+                let init = apify::InitOptions {
+                    unbuffered_first_pushes: 0,
+                    push_buffer_window: Duration::from_secs(5),
+                    ..Default::default()
+                };
+                Actor::main_with(init, apify::ExitOptions::default(), || async move {
+                    // As a crawler, which waits for its running requests.
+                    Actor::events().on(EventKind::Migrating, |_| async {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        drop(Actor::push_data_buffered(&json!({ "n": 1 })).unwrap());
+                    });
+                    let options = apify::RebootOptions { after_sleep: Some(Duration::ZERO), ..Default::default() };
+                    Actor::reboot_with(options).await?;
                     Ok(())
                 })
                 .await

@@ -182,9 +182,9 @@ dependencies = [
 
 [[package]]
 name = "apify-client"
-version = "0.17.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d85459eb6f74dfa525e523c7df91f5d44106cf218283576b8ad645cdd161ae5"
+checksum = "ccc665e84e97d4155a1609d393cc627a960b11b579143e1f40a35bc99756a240"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -643,7 +643,7 @@ dependencies = [
 [[package]]
 name = "crawlee"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#76bf0b2fefb7bef2577ce3c8222acd03e653f2df"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#023937bf8507150a88fb4976cc0e580a5a83fc04"
 dependencies = [
  "crawlee-basic",
  "crawlee-core",
@@ -656,7 +656,7 @@ dependencies = [
 [[package]]
 name = "crawlee-basic"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#76bf0b2fefb7bef2577ce3c8222acd03e653f2df"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#023937bf8507150a88fb4976cc0e580a5a83fc04"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -688,7 +688,7 @@ dependencies = [
 [[package]]
 name = "crawlee-core"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#76bf0b2fefb7bef2577ce3c8222acd03e653f2df"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#023937bf8507150a88fb4976cc0e580a5a83fc04"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -720,7 +720,7 @@ dependencies = [
 [[package]]
 name = "crawlee-http"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#76bf0b2fefb7bef2577ce3c8222acd03e653f2df"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#023937bf8507150a88fb4976cc0e580a5a83fc04"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -734,6 +734,7 @@ dependencies = [
  "ego-tree",
  "encoding_rs",
  "fancy-regex",
+ "html5ever",
  "http",
  "indexmap",
  "parking_lot",
@@ -752,7 +753,7 @@ dependencies = [
 [[package]]
 name = "crawlee-http-client"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#76bf0b2fefb7bef2577ce3c8222acd03e653f2df"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#023937bf8507150a88fb4976cc0e580a5a83fc04"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -793,7 +794,7 @@ dependencies = [
 [[package]]
 name = "crawlee-utils"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#76bf0b2fefb7bef2577ce3c8222acd03e653f2df"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#023937bf8507150a88fb4976cc0e580a5a83fc04"
 dependencies = [
  "chrono",
  "fancy-regex",

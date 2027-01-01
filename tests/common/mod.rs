@@ -246,13 +246,19 @@ impl FakeApi {
 
     /// Adds a request as another client would.
     pub fn add_request(&self, queue: &str, url: &str) {
+        self.add_request_with(queue, url, json!({}));
+    }
+
+    /// The same, with `fields` set on the request as they are, valid or not.
+    pub fn add_request_with(&self, queue: &str, url: &str, fields: Value) {
         let mut data = self.shared.data.lock();
         let lag = self.shared.head_lag.load(Ordering::SeqCst);
         let queue = data.queues.get_mut(queue).unwrap();
         let id = unique_key_to_request_id(url);
         let order = queue.order(false);
         let visible_from = queue.head_listings + u64::from(lag);
-        let body = json!({ "id": id, "url": url, "uniqueKey": url, "method": "GET", "retryCount": 0 });
+        let mut body = json!({ "id": id, "url": url, "uniqueKey": url, "method": "GET", "retryCount": 0 });
+        body.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
         queue.requests.insert(id, QueuedRequest { body, order, visible_from, lock: None });
     }
 

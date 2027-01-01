@@ -17,8 +17,8 @@ use crawlee::core::storage::backend::{
 use parking_lot::Mutex;
 
 use super::request_queue::{
-    HandBack, PURGE_UNSUPPORTED, finish_batch_add, get_request_by_id, newly_added, queue_metadata, send_batch,
-    update_request,
+    HandBack, LoadedRequest, PURGE_UNSUPPORTED, finish_batch_add, get_request_by_id, load_fetched_request, newly_added,
+    queue_metadata, send_batch, update_request,
 };
 use super::unsupported;
 use super::{DropHook, backend_error};
@@ -191,21 +191,29 @@ impl RequestQueueBackend for ApifySharedRequestQueue {
             Ok(mut head) => head.ids.push_front(id.clone()),
             Err(_) => tracing::debug!("Could not hand back request {id} to the head; its lock expires instead"),
         }));
-        let request = get_request_by_id(&self.client, &id).await?;
+        let loaded = load_fetched_request(&self.client, &id).await?;
         guard.disarm();
-        let Some(request) = request else {
-            // The head can list a request the main table does not serve yet; it comes back later.
-            tracing::debug!("Request fetched from the queue head was not found (id: {id}), will be retried later");
-            return Ok(None);
-        };
         let mut state = self.state.lock();
-        if request.handled_at.is_some() {
-            // Handled by another client in the meantime.
-            state.known.put(id, true);
-            return Ok(None);
+        match loaded {
+            LoadedRequest::Ready(request) => {
+                state.in_progress.insert(id);
+                return Ok(Some(*request));
+            }
+            // The head can list a request the main table does not serve yet; it comes back later.
+            LoadedRequest::Missing => {
+                tracing::debug!("Request fetched from the queue head was not found (id: {id}), will be retried later");
+            }
+            LoadedRequest::Handled => {
+                state.known.put(id, true);
+            }
+            LoadedRequest::Unreadable { was_already_handled } => {
+                state.known.put(id, true);
+                if !was_already_handled {
+                    state.estimated_handled += 1;
+                }
+            }
         }
-        state.in_progress.insert(id);
-        Ok(Some(request))
+        Ok(None)
     }
 
     async fn mark_request_as_handled(&self, request: &Request) -> StorageResult<Option<QueueOperationInfo>> {

@@ -82,8 +82,9 @@ pub struct InitOptions {
     pub spill_request_queue_after: Option<Duration>,
     /// Record the child runs started by [`Actor::start`], [`Actor::call`], [`Actor::start_task`]
     /// and [`Actor::call_task`] in the default key-value store. [`Actor::child_runs`],
-    /// [`CallOptions::abort_with_parent`](crate::CallOptions::abort_with_parent) and
-    /// `max_concurrent_child_runs` need it. Tracking costs resources, so it may be worth turning
+    /// [`CallOptions::abort_with_parent`](crate::CallOptions::abort_with_parent),
+    /// [`CallOptions::run_name`](crate::CallOptions::run_name), `max_concurrent_child_runs` and
+    /// [`Configuration::auto_memoize_child_runs`] need it. Tracking costs resources, so it may be worth turning
     /// off for a run that starts many child runs. Default `true`.
     pub track_child_runs: bool,
     /// Mute the warning logged once this run records more than 50 child runs.
@@ -430,17 +431,17 @@ impl Actor {
             tracing::debug!("The Actor was already initialized");
             return Ok(());
         }
-        let tracking = TrackingOptions {
-            track_child_runs: options.track_child_runs,
-            disable_excessive_child_run_warning: options.disable_excessive_child_run_warning,
-            max_concurrent_child_runs: options.max_concurrent_child_runs,
-        };
-        tracking.validate().map_err(InitError::ChildRunOptions)?;
-
         let configuration = Arc::new(match options.configuration {
             Some(configuration) => configuration,
             None => Configuration::try_from_env()?,
         });
+        let tracking = TrackingOptions {
+            track_child_runs: options.track_child_runs,
+            disable_excessive_child_run_warning: options.disable_excessive_child_run_warning,
+            max_concurrent_child_runs: options.max_concurrent_child_runs,
+            auto_memoize_child_runs: configuration.auto_memoize_child_runs,
+        };
+        tracking.validate().map_err(InitError::ChildRunOptions)?;
         // How much the runtime runs in parallel: the CPUs Rust sees (cgroup quotas included) and
         // the tokio worker threads.
         let runtime = tokio::runtime::Handle::current();
@@ -461,14 +462,18 @@ impl Actor {
             .request_queue_access(options.request_queue_access)
             .spill_default_request_queue_after(options.spill_request_queue_after);
         // What every run reads first, read while the run connects to the platform: the default
-        // storages' metadata (which opening them reads), the input, the child runs and the records
-        // asked for (those the store's listing finds), and whether the default request queue holds
+        // storages' metadata (which opening them reads), the input, the child runs, the owners of the
+        // crawlers' storages and the records asked for (those the store's listing finds), and whether the default request queue holds
         // requests already (a resumed run). Not with a storage of the Actor's own, which only
         // `force_cloud` storages bypass.
         // A storage installed before `init` is kept, so nothing is read ahead when any service was.
         if options.storage.is_none() && !Services::is_global_set() {
             if configuration.is_at_home && !configuration.default_key_value_store_id.is_empty() {
-                let keys = [configuration.input_key.as_str(), crate::child_runs::CHILD_RUNS_KVS_KEY];
+                let keys = [
+                    configuration.input_key.as_str(),
+                    crate::child_runs::CHILD_RUNS_KVS_KEY,
+                    crawlee::core::storage::ordered_names::OWNERS_KEY,
+                ];
                 let keys = keys.into_iter().chain(options.prefetch_records.iter().map(String::as_str));
                 cloud.prefetch_key_value_store(&configuration.default_key_value_store_id, keys);
             }
@@ -496,6 +501,9 @@ impl Actor {
         // the local event manager of the global services.
         if configuration.is_at_home {
             let events = EventManager::new(configuration.crawlee.persist_state_interval);
+            // The platform sends them as soon as the connection opens, while a crawler listens only
+            // once it runs.
+            events.replay_to_late_listeners([EventKind::Migrating, EventKind::Aborting]);
             Services::set_global_event_manager(events).map_err(InitError::ServiceConflict)?;
         }
         let (storage, platform_storage): (Arc<dyn StorageBackend>, _) = match options.storage {

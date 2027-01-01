@@ -109,6 +109,13 @@ pub struct Configuration {
     pub charged_event_counts: Option<String>,
     /// `ACTOR_STORAGES_JSON`: the storages of the Actor's schema, by alias.
     pub actor_storages_json: Option<String>,
+    /// `APIFY_AUTO_MEMOIZE_CHILD_RUNS`: gives each start or call of a child run without a
+    /// [`run_name`](crate::CallOptions::run_name) an implicit one, derived from the Actor or task, the
+    /// input, and the `build`, `force_permission_level` and `webhooks` options. Identical calls then
+    /// return the same child run, a failed one too; other options, such as the memory, make no
+    /// difference. An input under a `content_type` other than JSON fails the call. Needs
+    /// [`InitOptions::track_child_runs`](crate::InitOptions::track_child_runs).
+    pub auto_memoize_child_runs: bool,
     /// `storageClientOptions` of `crawlee.json` (no variable, as in JS): options of the API clients
     /// the SDK makes.
     pub storage_client_options: StorageClientOptions,
@@ -444,6 +451,7 @@ impl Configuration {
             actor_pricing_info: sources.string(&["APIFY_ACTOR_PRICING_INFO"], "actorPricingInfo"),
             charged_event_counts: sources.string(&["APIFY_CHARGED_ACTOR_EVENT_COUNTS"], "chargedEventCounts"),
             actor_storages_json: sources.string(&["ACTOR_STORAGES_JSON"], "actorStoragesJson"),
+            auto_memoize_child_runs: sources.bool_or(&["APIFY_AUTO_MEMOIZE_CHILD_RUNS"], "autoMemoizeChildRuns", false),
             storage_client_options: match sources.file.get("storageClientOptions") {
                 None | Some(Value::Null) => StorageClientOptions::default(),
                 Some(Value::Object(options)) => StorageClientOptions::from_json(options)?,
@@ -479,6 +487,7 @@ mod tests {
     fn defaults() {
         let config = Configuration::default();
         assert!(!config.is_at_home);
+        assert!(!config.auto_memoize_child_runs);
         assert_eq!(config.api_base_url, "https://api.apify.com/");
         assert_eq!(config.api_public_base_url, "https://api.apify.com");
         assert_eq!(config.default_dataset_id, "default");
@@ -629,6 +638,7 @@ mod tests {
                 ("APIFY_TIMEOUT_AT", "2018-01-01T01:00:00.000Z"),
                 ("ACTOR_MAX_PAID_DATASET_ITEMS", "1000"),
                 ("APIFY_DEDICATED_CPUS", "2.5"),
+                ("APIFY_AUTO_MEMOIZE_CHILD_RUNS", "true"),
             ],
             None,
         );
@@ -641,5 +651,6 @@ mod tests {
         assert_eq!(config.timeout_at.unwrap().to_rfc3339(), "2017-01-01T01:00:00+00:00");
         assert_eq!(config.max_paid_dataset_items, Some(1000));
         assert_eq!(config.dedicated_cpus, Some(2.5));
+        assert!(config.auto_memoize_child_runs);
     }
 }

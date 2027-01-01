@@ -643,7 +643,7 @@ dependencies = [
 [[package]]
 name = "crawlee"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#edf5bbf5d573cea54ace0fa68f391aa0f35cd17f"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fjs-sync-4.0.2#1c1ee518c96e72412a8a6ff88ff53330d17ec8c6"
 dependencies = [
  "crawlee-basic",
  "crawlee-core",
@@ -656,7 +656,7 @@ dependencies = [
 [[package]]
 name = "crawlee-basic"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#edf5bbf5d573cea54ace0fa68f391aa0f35cd17f"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fjs-sync-4.0.2#1c1ee518c96e72412a8a6ff88ff53330d17ec8c6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -688,7 +688,7 @@ dependencies = [
 [[package]]
 name = "crawlee-core"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#edf5bbf5d573cea54ace0fa68f391aa0f35cd17f"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fjs-sync-4.0.2#1c1ee518c96e72412a8a6ff88ff53330d17ec8c6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -720,7 +720,7 @@ dependencies = [
 [[package]]
 name = "crawlee-http"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#edf5bbf5d573cea54ace0fa68f391aa0f35cd17f"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fjs-sync-4.0.2#1c1ee518c96e72412a8a6ff88ff53330d17ec8c6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -752,7 +752,7 @@ dependencies = [
 [[package]]
 name = "crawlee-http-client"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#edf5bbf5d573cea54ace0fa68f391aa0f35cd17f"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fjs-sync-4.0.2#1c1ee518c96e72412a8a6ff88ff53330d17ec8c6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -793,7 +793,7 @@ dependencies = [
 [[package]]
 name = "crawlee-utils"
 version = "0.1.0"
-source = "git+https://github.com/apify-projects/crawlee-rs?branch=master#edf5bbf5d573cea54ace0fa68f391aa0f35cd17f"
+source = "git+https://github.com/apify-projects/crawlee-rs?branch=claude%2Fjs-sync-4.0.2#1c1ee518c96e72412a8a6ff88ff53330d17ec8c6"
 dependencies = [
  "chrono",
  "fancy-regex",

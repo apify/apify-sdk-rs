@@ -234,6 +234,9 @@ These follow from Rust's types, or keep the API idiomatic where JS's shape would
 - **"No limit" is `None`.** Counts JS reports as `Infinity` (the events chargeable within the
   budget, a limit of none) are `Option<u64>` here, `None` for no limit. Storage metadata uses the
   crawlee-rs types, with the platform's other fields in their `extra` map.
+- **The warning about a call that used half of its retries** counts with the configured
+  `maxRetries`, or 8. A client does not tell its HTTP backend another `max_retries` set on
+  `Actor::new_client_builder()`, which changes the retries but not when the warning is logged.
 
 ## Extras
 
